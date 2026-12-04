@@ -1,10 +1,15 @@
 # NebulaOS (2026-11-08, mid-print freeze investigation): no power-saving sleep
-# for the Wi-Fi SDIO bus or for USB. Costs a few tens of mW; removes two
-# low-level sleep/wake paths suspected in the freeze:
-#  - USB: every device and hub stays awake (no runtime suspend), so the dwc2
-#    host controller never clock-gates - also devices plugged in later.
-#  - Wi-Fi: the brcmfmac SDIO bus never sleeps, so the CYW43430 is not put
-#    through a KSO sleep/wake after every 20 ms without traffic (kernel
-#    parameter nebulaos_sdio_idle, 0 = never; kernel 95d0321e+).
-ACTION=="add", SUBSYSTEM=="usb", TEST=="power/control", ATTR{power/control}="on"
+# for the Wi-Fi SDIO bus: the brcmfmac SDIO bus never sleeps, so the CYW43430
+# is not put through a KSO sleep/wake after every 20 ms without traffic
+# (kernel parameter nebulaos_sdio_idle, 0 = never; kernel 95d0321e+).
+#
+# USB sleeps again as the kernel decides (#41, 2026-12-04). From 1.0.2 to
+# 1.0.5 this file also kept every USB device and hub awake (power/control=on),
+# a freeze suspect that the freezes disproved. With nothing in use on the bus,
+# the pad's internal hub could then never suspend, so the USB port never did,
+# and the controller raised its start-of-frame interrupt 8,000 times a second
+# on CPU0 for nothing (seen in every #41 recording, also with no USB device
+# plugged in). The kernel's default lets a hub suspend when no device below it
+# is busy; devices themselves (camera, USB stick) stay awake as before, so
+# with a camera or stick plugged in nothing changes.
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", TEST=="/sys/module/brcmfmac/parameters/nebulaos_sdio_idle", RUN+="/bin/sh -c 'echo 0 > /sys/module/brcmfmac/parameters/nebulaos_sdio_idle'"
