@@ -31,7 +31,7 @@ PROBES = ("schedsnap.py", "timerlat.py", "ptyrtt.py", "kduty.py", "adxl_overflow
           "lv_m1.py", "lv_s1.sh", "lv_s2.sh", "lv_g5.sh", "lv_cam.sh", "lv_g6.sh", "lv_g7.sh", "lv_g8.sh", "lv_g9.sh", "lv_g10.sh", "lv_ng1.py", "pf_cam.sh", "fb_ng3.sh", "fb_cam10.sh",
           "gs_services.sh", "gs_display.sh", "gs_sleep.sh", "gs_bootmode.sh", "gs_wifi.sh",
           "provoke.sh", "qstatus.py", "ddrchurn.gz.b64", "mcusoak.gz.b64", "fbwc.gz.b64",
-          "smtstress.gz.b64", "camstress.gz.b64")
+          "smtstress.gz.b64", "camstress.gz.b64", "fptest.gz.b64", "cpuclk.gz.b64")
 # Pinned data files embedded compressed (dropbear refuses a command longer than
 # MAX_CMD_LEN = 9000 bytes, so a whole profile must stay under SCRIPT_LIMIT).
 DATA_FILES = ("klipper-dict-board.json",)
@@ -1030,7 +1030,8 @@ CAPTURE_PROFILES = {
 }
 
 # Defined by the plan as reversible state changes: TOOL-02 `exercise`, never `capture`.
-EXERCISE_ONLY = ("camera-resume", "camera-states", "memexercise", "sof-filter-ab", "storage-autosuspend",
+EXERCISE_ONLY = ("cpu-mhz-1200", "cpu-mhz-1104", "cpu-mhz-1008", "cpu-mhz-960", "cpu-mhz-912", "cpu-mhz-864", "cpu-mhz-816", "cpu-mhz-768", "fp-check", "fp-check-60m", "fp-check-one",
+                 "camera-resume", "camera-states", "memexercise", "sof-filter-ab", "storage-autosuspend",
                  "cpu-load", "camera-viewer", "wifi-load", "usb-storage-io", "ktimers-ab", "ttyflip-ab",
                  "memexercise-sw100", "watchdog-arm", "watchdog-fire", "camera-resolution-trial", "nebula-camera-sweep", "nebula-camera-sweep2", "nebula-camera-sweep3", "nebula-camera-set-defaults", "nebula-camera-hue-sweep",
                  "ddr-churn-30m", "ddr-churn-cam-30m", "print-load-soak",
@@ -2431,3 +2432,39 @@ CAPTURE_PROFILES["status-cost"] = (
     "echo \"== $f: stalls $(grep -c 'busy for' $f) total, $(grep -oE 'busy for [0-9.]+' $f | awk '$3>=0.1' | wc -l) >= 0.1 s, max $(grep -oE 'busy for [0-9.]+' $f | awk '$3>m{m=$3} END{print m+0}') s\"; "
     "grep -A3 'busy for' $f | grep \"^- '\" | sed -E 's/:[0-9]+\\)/)/; s/,$//' | sort | uniq -c | sort -rn | head -n 12; done",
     False, "qstatus.py", 300)
+
+
+# #41 (2026-12-04): the CPU clock as the cause of the mid-print freeze. Datel OS
+# (open firmware for the Creality K1, the same X2000 and the same CPCCR) found
+# wrong double-precision results at the stock 1200 MHz, mostly with both
+# hardware threads busy, and none at 912 MHz in 1.7 million rounds; every #41
+# freeze recording shows both hardware threads busy at the stop. tools/hwcap/
+# fptest.c: one worker pinned to each CPU computes the same double-precision
+# rounds and compares every result bit for bit with a reference. tools/hwcap/
+# cpuclk.c: CPU clock to N MHz - CPU and L2 parked on MPLL/2 while the APLL is
+# reprogrammed, then back; refuses (nothing written) unless CPU and L2 are the
+# APLL's only users. Both built with the 1.0.5 Buildroot toolchain (build line
+# in each file), gzip -9 -n, base64. No motion, no heater, idle printer only.
+# cpu-mhz-N keeps the clock until the next boot (no undo: that is the point);
+# `cpu-clock` reads it back. A freeze during fp-check shows as the 10 s lines
+# stopping and a lost connection.
+def _hwcap_bin(name):
+    return ("python3 -c \"import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode("
+            "open('$T/%s.gz.b64').read())))\" > $T/%s && chmod +x $T/%s || exit 4; " % (name, name, name))
+
+
+_CLK_REGS = ("echo \"clock: regs CPCCR=$(devmem 0x10000000 32) CPAPCR=$(devmem 0x10000010 32) "
+             "CPCSR=$(devmem 0x100000d4 32) up=$(cut -d' ' -f1 /proc/uptime)\"")
+
+CAPTURE_PROFILES["cpu-clock"] = (_hwcap_bin("cpuclk") + "$T/cpuclk", False, "cpuclk.gz.b64", 60)
+
+for _mhz in (1200, 1104, 1008, 960, 912, 864, 816, 768):
+    EXERCISE_PROFILES["cpu-mhz-%d" % _mhz] = (
+        _IDLE_GUARD + _hwcap_bin("cpuclk") + "$T/cpuclk %d; echo \"CPUCLK_EXIT=$?\"" % _mhz, "true", 120)
+    EXERCISE_PROBES["cpu-mhz-%d" % _mhz] = ("cpuclk.gz.b64",)
+
+for _name, _secs, _threads in (("fp-check", 600, 2), ("fp-check-60m", 3600, 2), ("fp-check-one", 600, 1)):
+    EXERCISE_PROFILES[_name] = (
+        _IDLE_GUARD + _hwcap_bin("fptest") + _CLK_REGS + "; $T/fptest %d %d; echo \"FP_EXIT=$?\"; " % (_secs, _threads)
+        + _CLK_REGS, "pkill -f $T/fptest 2>/dev/null; true", _secs + 300)
+    EXERCISE_PROBES[_name] = ("fptest.gz.b64",)
