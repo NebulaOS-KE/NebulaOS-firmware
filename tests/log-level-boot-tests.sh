@@ -49,7 +49,8 @@ NEBULAOS_LOG_LEVEL_FILE="$WORK/level" NEBULAOS_FLIGHTREC_CTL="$WORK/ctl" sh "$S0
 expect "no recorder: says so, no file created" "$(cat "$WORK/out"; [ -e "$WORK/ctl" ] && echo created)" \
 	"nebulaos-blackbox: recorder detail not available"
 
-expect "image default is info in a release" "$(cat "$OV/etc/nebulaos/log-level-default")" "info"
+# test build 1.0.6-test1 (branch dev/1.0.6-test1 only, never merged): debug
+expect "image default is debug in this test build" "$(cat "$OV/etc/nebulaos/log-level-default")" "debug"
 grep -q '= verbose ] && MOONRAKER_VERBOSE=-v' "$OV/etc/init.d/S56moonraker" \
 	&& pass "Moonraker -v only at verbose" || fail "S56moonraker: -v not tied to verbose"
 grep -q '= debug ] && MOONRAKER_VERBOSE' "$OV/etc/init.d/S56moonraker" \
