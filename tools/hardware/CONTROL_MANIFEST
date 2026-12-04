@@ -32,7 +32,7 @@ c0131b14e0917f4740ebb2827c971828cbe7b9ad9b3d1f4e17de27f766511dc8  host  tools/hw
 0bcb3457cbed207a25529bdcf3e1781a6a9968361ff44232ebdfccd67c0863e6  host  tools/hwcap/smtstress.gz.b64
 5103c097669f73feec63abbc738ef902543da8345a09877cd3fb513f27e08ebe  host  tools/hwcap/camstress.gz.b64
 85207a737096cbf5453949fc90c6d101a589ad70ed5a26412de84c1535c753fd  host  tools/hwcap/fptest.gz.b64
-e0020a8adb1f1ed56c62289412e00b259a37ddf19a224add1ae64c3aea234797  host  tools/hwcap/cpuclk.gz.b64
+43d835b4de7231ebeee81b85859c453689d6ce3208a0ff1623e81134e0ecd6fa  host  tools/hwcap/cpuclk.gz.b64
 808a598b41e8768ea5997ddf5e671dbe088055b3e2971c0939216ba891b7b406  host  tools/hwcap/klipper-dict-board.json
 19f336c5f89f6086b72ec66ccdecc6a2876a8c3245c30c92276e3639b65aac82  host  tools/hwcap/fb_cam10.sh
 27d09732bd0699d3d2ced39c3d080548abe5d062a1e10453ad9a8c1983fa4131  host  tools/hwcap/fb_ng3.sh

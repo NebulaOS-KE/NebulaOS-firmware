@@ -86,9 +86,14 @@ static double now_s(void)
 static int wait_bits(unsigned off, uint32_t mask, uint32_t want, double max_s)
 {
 	double t0 = now_s();
+	int i;
 
 	if (fake)
 		return 0;
+	/* let a just-started mux switch or divider change show in the status
+	 * bits before trusting them (100 uncached reads, ~10-20 us) */
+	for (i = 0; i < 100; i++)
+		(void)rd(off);
 	while ((rd(off) & mask) != want)
 		if (now_s() - t0 > max_s)
 			return -1;
