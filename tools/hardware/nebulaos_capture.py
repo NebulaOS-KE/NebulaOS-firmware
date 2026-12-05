@@ -656,6 +656,15 @@ CAPTURE_PROFILES = {
         "awk -v c=$c '/^== /{on=($2==c\":\" && /events recorded/); next} {sub(/dt= */,\"dt=\")} on && $1==c' \"$F\" | "
         "tail -n 4000 | awk '$4==\"IRQ>\"{print substr($6,1,6)}' | sort | uniq -c | sort -rn | head -n 15; done",
         False, None, 120),
+    # 2026-12-05 (#41): the newest FREEZE flight recording in full, gzip +
+    # base64 at nice 19 (4 MB of text is ~0.7 MB this way, under the 1 MB
+    # capture limit; blackbox-full is cut there). Decode on the host:
+    # sed -n '/gzip-base64-begin/,/gzip-base64-end/p' | sed '1d;$d' | base64 -d | gunzip.
+    # Read-only.
+    "freeze-file": ("N=/usr/data/nebulaos/logs/crash; F=$(ls -t $N/*-FREEZE-flightrec.txt 2>/dev/null | head -n 1); "
+        "echo \"== $F $(wc -c < \"$F\") bytes md5=$(md5sum < \"$F\" | cut -c1-32)\"; "
+        "echo '== gzip-base64-begin'; nice -n 19 gzip -6 -c \"$F\" | base64; echo '== gzip-base64-end'",
+        False, None, 120),
     # 2026-11-21 (#29, colours off): the camera's current controls, the saved
     # NebulaOS camera settings and one snapshot from the running stream
     # (base64, decoded on the host). Read-only: v4l2-ctl only lists.
