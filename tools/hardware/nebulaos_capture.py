@@ -31,7 +31,7 @@ PROBES = ("schedsnap.py", "timerlat.py", "ptyrtt.py", "kduty.py", "adxl_overflow
           "lv_m1.py", "lv_s1.sh", "lv_s2.sh", "lv_g5.sh", "lv_cam.sh", "lv_g6.sh", "lv_g7.sh", "lv_g8.sh", "lv_g9.sh", "lv_g10.sh", "lv_ng1.py", "pf_cam.sh", "fb_ng3.sh", "fb_cam10.sh",
           "gs_services.sh", "gs_display.sh", "gs_sleep.sh", "gs_bootmode.sh", "gs_wifi.sh",
           "provoke.sh", "qstatus.py", "ddrchurn.gz.b64", "mcusoak.gz.b64", "fbwc.gz.b64",
-          "smtstress.gz.b64", "camstress.gz.b64", "fptest.gz.b64", "cpuclk.gz.b64")
+          "smtstress.gz.b64", "camstress.gz.b64", "fptest.gz.b64", "cpuclk.gz.b64", "storestarve.gz.b64")
 # Pinned data files embedded compressed (dropbear refuses a command longer than
 # MAX_CMD_LEN = 9000 bytes, so a whole profile must stay under SCRIPT_LIMIT).
 DATA_FILES = ("klipper-dict-board.json",)
@@ -1030,7 +1030,7 @@ CAPTURE_PROFILES = {
 }
 
 # Defined by the plan as reversible state changes: TOOL-02 `exercise`, never `capture`.
-EXERCISE_ONLY = ("cpu-mhz-1200", "cpu-mhz-1104", "cpu-mhz-1008", "cpu-mhz-960", "cpu-mhz-912", "cpu-mhz-864", "cpu-mhz-816", "cpu-mhz-768", "fp-check", "fp-check-60m", "fp-check-one",
+EXERCISE_ONLY = ("store-starve", "store-starve-20m", "cpu-mhz-1200", "cpu-mhz-1104", "cpu-mhz-1008", "cpu-mhz-960", "cpu-mhz-912", "cpu-mhz-864", "cpu-mhz-816", "cpu-mhz-768", "fp-check", "fp-check-60m", "fp-check-one",
                  "camera-resume", "camera-states", "memexercise", "sof-filter-ab", "storage-autosuspend",
                  "cpu-load", "camera-viewer", "wifi-load", "usb-storage-io", "ktimers-ab", "ttyflip-ab",
                  "memexercise-sw100", "watchdog-arm", "watchdog-fire", "camera-resolution-trial", "nebula-camera-sweep", "nebula-camera-sweep2", "nebula-camera-sweep3", "nebula-camera-set-defaults", "nebula-camera-hue-sweep",
@@ -2468,3 +2468,19 @@ for _name, _secs, _threads in (("fp-check", 600, 2), ("fp-check-60m", 3600, 2), 
         _IDLE_GUARD + _hwcap_bin("fptest") + _CLK_REGS + "; $T/fptest %d %d; echo \"FP_EXIT=$?\"; " % (_secs, _threads)
         + _CLK_REGS, "pkill -f $T/fptest 2>/dev/null; true", _secs + 300)
     EXERCISE_PROBES[_name] = ("fptest.gz.b64",)
+
+# 2026-12-05 (#41, the 912 MHz test build froze too): can a store of one
+# hardware thread be held back while both threads spin in tight read loops?
+# Stock 4.4 ends every spin_unlock with a sync (nudge_writes); our 6.6 queued
+# spinlocks release with a plain store and wait in tight load loops
+# (cpu_relax() = barrier()). tools/hwcap/storestarve.c: thread A on CPU0 and
+# thread B on CPU1 (SCHED_FIFO 1) hand a counter back and forth, each storing
+# and then spinning; variants split / sameline (plain) and syncstore /
+# syncloop (with sync, as stock / as Loongson-3's cpu_relax). User space only,
+# interrupts stay on: it cannot hang the printer. Long round trips only in the
+# plain variants = writes held back by the read loops.
+for _name, _secs in (("store-starve", 240), ("store-starve-20m", 1200)):
+    EXERCISE_PROFILES[_name] = (
+        _IDLE_GUARD + _hwcap_bin("storestarve") + _CLK_REGS + "; $T/storestarve %d; echo \"STORESTARVE_EXIT=$?\"" % _secs,
+        "pkill -f $T/storestarve 2>/dev/null; true", _secs + 300)
+    EXERCISE_PROBES[_name] = ("storestarve.gz.b64",)

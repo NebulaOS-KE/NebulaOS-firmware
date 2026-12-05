@@ -49,6 +49,7 @@ HOST=(
   tools/hwcap/camstress.gz.b64
   tools/hwcap/fptest.gz.b64
   tools/hwcap/cpuclk.gz.b64
+  tools/hwcap/storestarve.gz.b64
   tools/hwcap/klipper-dict-board.json
   tools/hwcap/fb_cam10.sh
   tools/hwcap/fb_ng3.sh
