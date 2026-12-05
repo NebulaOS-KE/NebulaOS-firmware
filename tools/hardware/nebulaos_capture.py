@@ -641,6 +641,21 @@ CAPTURE_PROFILES = {
         "rm -f /tmp/nfr-sec.$$; P=$(ls -t $N/*-pmsg-ramoops-0.txt 2>/dev/null | head -n 1); "
         "echo \"== $P (last 15)\"; tail -n 15 \"$P\" | cut -c1-400",
         False, None, 120),
+    # 2026-12-05 (#41): the newest FREEZE recording's events other than the
+    # interrupt entries/exits (context switches, threaded IRQs, softirqs,
+    # work items, timers), per CPU, the last 400 each, and where each CPU's
+    # interrupts landed in its last 4000 events. The full recording is over
+    # 1 MB, where blackbox-full is cut; freeze-tails shows only the last 120
+    # lines (15 ms of USB start-of-frame interrupts on CPU0). Read-only.
+    "freeze-events": ("N=/usr/data/nebulaos/logs/crash; F=$(ls -t $N/*-FREEZE-flightrec.txt 2>/dev/null | head -n 1); "
+        "echo \"== $F\"; head -n 4 \"$F\"; "
+        "for c in cpu0 cpu1; do echo \"== $c events other than IRQ>/IRQ< (last 400)\"; "
+        "awk -v c=$c '/^== /{on=($2==c\":\" && /events recorded/); next} {sub(/dt= */,\"dt=\")} "
+        "on && $1==c && $4!=\"IRQ>\" && $4!=\"IRQ<\"' \"$F\" | tail -n 400; "
+        "echo \"== $c interrupted addresses in its last 4000 events (count, first 6 characters)\"; "
+        "awk -v c=$c '/^== /{on=($2==c\":\" && /events recorded/); next} {sub(/dt= */,\"dt=\")} on && $1==c' \"$F\" | "
+        "tail -n 4000 | awk '$4==\"IRQ>\"{print substr($6,1,6)}' | sort | uniq -c | sort -rn | head -n 15; done",
+        False, None, 120),
     # 2026-11-21 (#29, colours off): the camera's current controls, the saved
     # NebulaOS camera settings and one snapshot from the running stream
     # (base64, decoded on the host). Read-only: v4l2-ctl only lists.
