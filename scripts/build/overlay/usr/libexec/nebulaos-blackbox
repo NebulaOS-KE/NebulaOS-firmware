@@ -35,6 +35,9 @@
 #                ("nebulaos-freeze:", 1.0.2): the printer froze and the
 #                kernel dumped its state 40 s later
 #   CRASH        a kernel panic or oops dump is in pstore
+#   POWER_OFF    (dump) the panic dump comes from a shutdown: the pad cannot
+#                cut its own power, jz_hibernate() loops until the hard
+#                lockup detector panics (#41, 2026-12-07)
 #   RESTART      the heartbeat log ends in "shutdown clean" (rcK), or the
 #                SoC scratch word holds the kernel's reboot signature 0x3535
 #                (every software restart writes it, also `reboot -f`; a
@@ -48,6 +51,14 @@
 #                above, and the SoC says watchdog reset
 #   POWER_ON     nothing in pstore and a power-on reset (RAM lost: switched
 #                on, or a power cut)
+#   POWER_CYCLED a power-on reset, but the previous boot's kernel log
+#                survived in part: switched off and on again quickly (often
+#                by hand after a freeze, before the watchdog restarted it).
+#                The evidence is kept; RAM decay can damage it.
+#
+# The reset PC (kernel nebulaos_resetpc, 2026-12-07): CP0 ErrorEPC per CPU
+# at boot, the instruction each thread ran when the reset hit. Written to
+# last-reset (RESET_PC_CPU<n>=) and kept next to the crash files.
 #
 # Never fails the boot: every step is best effort.
 
@@ -68,6 +79,7 @@ PROC="${NEBULAOS_PROC:-/proc}"
 # Kernel flight recorder (kernel CONFIG_NEBULAOS_FLIGHTREC, 2026-11-14): the
 # previous boot's last kernel events per CPU, kept across a watchdog reset.
 FLIGHTREC="${NEBULAOS_FLIGHTREC_PREV:-/proc/nebulaos_flightrec_prev}"
+RESETPC="${NEBULAOS_RESETPC:-/proc/nebulaos_resetpc}"
 KEEP_CRASHES=5
 KEEP_HISTORY=100
 INTERVAL="${NEBULAOS_HEARTBEAT_INTERVAL:-10}"
@@ -87,14 +99,17 @@ hex() {
 
 REBOOT_SIGNATURE=13621    # 0x3535, soc-x2000/reset.c jz_wdt_restart
 
-# reason <console file or empty> <dump 0/1> <rsr decimal or empty>
-#        <cppsr decimal or empty> <pmsg file or empty>
+# reason <console file or empty> <dump 0/1/2> <rsr decimal or empty>
+#        <cppsr decimal or empty> <pmsg file or empty> <dump is a shutdown 0/1>
 reason() {
-	console="$1"; dump="$2"; rsr="$3"; cppsr="${4:-}"; pmsg="${5:-}"
+	console="$1"; dump="$2"; rsr="$3"; cppsr="${4:-}"; pmsg="${5:-}"; hib="${6:-0}"
 	# dump 2: the panic came from the watchdog pre-timeout handler
 	# (ingenic_wdt.c, "nebulaos-freeze:") - a freeze that left its state.
 	if [ "$dump" = 2 ]; then echo FREEZE; return; fi
-	if [ "$dump" = 1 ]; then echo CRASH; return; fi
+	if [ "$dump" = 1 ]; then
+		if [ "$hib" = 1 ]; then echo POWER_OFF; else echo CRASH; fi
+		return
+	fi
 	if [ -n "$pmsg" ] && [ -s "$pmsg" ] && grep -v '^$' "$pmsg" 2>/dev/null | tail -n 1 | grep -q '^shutdown clean'; then
 		echo RESTART; return
 	fi
@@ -118,7 +133,7 @@ reason() {
 	# with RAM lost: a previous kernel log that survived means the power
 	# never went, so that stays UNKNOWN (and its evidence is kept).
 	if [ $((rsr & 5)) -ne 0 ] || [ "$rsr" = 0 ]; then
-		if [ -n "$console" ] && [ -s "$console" ]; then echo UNKNOWN; else echo POWER_ON; fi
+		if [ -n "$console" ] && [ -s "$console" ]; then echo POWER_CYCLED; else echo POWER_ON; fi
 		return
 	fi
 	echo UNKNOWN
@@ -138,18 +153,21 @@ collect() {
 	if [ "$PSTORE_DIR" = /sys/fs/pstore ] && ! grep -q " /sys/fs/pstore " /proc/mounts 2>/dev/null; then
 		mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 	fi
-	console=""; dump=0; pmsg=""
+	console=""; dump=0; pmsg=""; hib=0
 	for f in "$PSTORE_DIR"/*; do
 		[ -f "$f" ] || continue
 		case "${f##*/}" in
 			console-ramoops*) console="$f" ;;
-			dmesg-ramoops*) if grep -q 'nebulaos-freeze:' "$f" 2>/dev/null; then dump=2; elif [ "$dump" = 0 ]; then dump=1; fi ;;
+			dmesg-ramoops*) if grep -q 'nebulaos-freeze:' "$f" 2>/dev/null; then dump=2; elif [ "$dump" = 0 ]; then dump=1; fi
+				grep -q 'jz_hibernate:' "$f" 2>/dev/null && hib=1 ;;
 			pmsg-ramoops*) pmsg="$f" ;;
 		esac
 	done
 	rsr=$(param nebulaos_reset_rsr)
 	cppsr=$(param nebulaos_reset_cppsr)
-	why=$(reason "$console" "$dump" "$rsr" "$cppsr" "$pmsg")
+	why=$(reason "$console" "$dump" "$rsr" "$cppsr" "$pmsg" "$hib")
+	resetpc=""
+	[ -r "$RESETPC" ] && resetpc=$(grep '^cpu[0-9]' "$RESETPC" 2>/dev/null)
 	# Read before pstore is emptied below.
 	last_hb=""
 	[ -n "$pmsg" ] && last_hb=$(grep '^hb ' "$pmsg" 2>/dev/null | tail -n 1 | cut -c1-200)
@@ -173,7 +191,11 @@ collect() {
 
 	# The evidence of a freeze, a crash or an unexplained reset is kept.
 	case "$why" in
-		CRASH|FREEZE|UNKNOWN)
+		CRASH|FREEZE|UNKNOWN|POWER_CYCLED)
+			if [ -n "$resetpc" ]; then
+				mkdir -p "$CRASH_DIR"
+				echo "$resetpc" > "$CRASH_DIR/$stamp-$why-resetpc.txt" 2>/dev/null
+			fi
 			if ls "$PSTORE_DIR"/* >/dev/null 2>&1; then
 				mkdir -p "$CRASH_DIR"
 				for f in "$PSTORE_DIR"/*; do
@@ -205,12 +227,17 @@ collect() {
 		echo "PSTORE_DUMP=$([ "$dump" = 1 ] && echo yes || { [ "$dump" = 2 ] && echo freeze || echo no; })"
 		echo "PSTORE_HEARTBEAT=$([ -n "$pmsg" ] && echo yes || echo no)"
 		[ -n "$pmsg" ] && echo "LAST_HEARTBEAT=$last_hb"
+		echo "$resetpc" | while read -r c pc rest; do
+			[ -n "$c" ] && echo "RESET_PC_$(echo "$c" | tr a-z A-Z)=${pc#errorepc=} $rest"
+		done
 		echo "CHECKED_AT=$stamp UPTIME=$uptime_s"
 	} > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE"
 
 	line="$stamp boot after $why reset_status=$(hex "$rsr")"
 	last=$(echo "$last_hb" | cut -d' ' -f2)
 	[ -n "$last" ] && line="$line last_heartbeat=$last"
+	pc0=$(echo "$resetpc" | sed -n 's/^cpu0 errorepc=\(0x[0-9a-f]*\) [a-z]* \([^ ]*\).*/\1:\2/p')
+	[ -n "$pc0" ] && line="$line reset_pc0=$pc0"
 	echo "$line" >> "$HISTORY" 2>/dev/null
 	if [ "$(wc -l < "$HISTORY" 2>/dev/null)" -gt "$KEEP_HISTORY" ] 2>/dev/null; then
 		tail -n "$KEEP_HISTORY" "$HISTORY" > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"

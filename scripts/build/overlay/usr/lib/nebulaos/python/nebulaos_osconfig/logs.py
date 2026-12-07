@@ -55,7 +55,9 @@ RUN_FILES = ("/run/nebulaos-boot-scripts.log", "/var/run/nebulaos-boot-timing.lo
              "/run/nebulaos-mcu-guard.state", "/run/nebulaos/last-reset",
              # #27 (1.0.5): what the boot steps for stock's hardware settings found
              "/run/nebulaos/ddr-qos", "/run/nebulaos/usb-power",
-             "/proc/meminfo", "/proc/cmdline")
+             "/proc/meminfo", "/proc/cmdline",
+             # #41 (2026-12-07): CP0 ErrorEPC per CPU at boot (kernel nebulaos_resetpc)
+             "/proc/nebulaos_resetpc")
 CHUNK = 65536
 DEBUG_HOURS = 24
 # #27 (test build 2): the screen keeps its own level in its config

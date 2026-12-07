@@ -43,7 +43,8 @@ check "kernel log ending in 'Restarting system' is a RESTART (secondary)" "$(sh 
 check "kernel log ending in 'Power down' is POWER_OFF" "$(sh "$BB" reason "$C.off" 0 4 0 "")" POWER_OFF
 check "kernel log that just stops + watchdog reset + no signature is a FREEZE" "$(sh "$BB" reason "$C.freeze" 0 2 0 "$M.hb")" FREEZE
 check "no reset status from the kernel (old image) is UNKNOWN, not FREEZE" "$(sh "$BB" reason "$C.freeze" 0 "" "" "")" UNKNOWN
-check "kernel log that just stops + reset pin is UNKNOWN" "$(sh "$BB" reason "$C.freeze" 0 1 0 "")" UNKNOWN
+check "kernel log that survived a power-on reset is POWER_CYCLED (switched off and on)" "$(sh "$BB" reason "$C.freeze" 0 1 0 "")" POWER_CYCLED
+check "a panic dump from a shutdown (jz_hibernate loop) is POWER_OFF, not CRASH" "$(sh "$BB" reason "$C.freeze" 1 2 0 "$M.clean" 1)" POWER_OFF
 check "no pstore + power-on reset is POWER_ON" "$(sh "$BB" reason "" 0 4 0 "")" POWER_ON
 check "no pstore + RSR_PR (0x1, switched on) is POWER_ON" "$(sh "$BB" reason "" 0 1 0 "")" POWER_ON
 check "no pstore + RSR_PR|WR (0x3) is UNKNOWN, not POWER_ON" "$(sh "$BB" reason "" 0 3 0 "")" UNKNOWN
@@ -125,6 +126,37 @@ printf 'Panic#1 Part1\nKernel panic - not syncing: softlockup: hung tasks\n' > "
 collect
 grep -q '^REASON=CRASH$' "$WORK/run/last-reset" && pass "crash: REASON=CRASH" || fail "crash: $(cat "$WORK/run/last-reset" 2>&1)"
 ls "$L/crash" | grep -q -- '-CRASH-dmesg-ramoops-0.txt$' && pass "crash: the panic dump is kept" || fail "crash dump not kept"
+
+# 2026-12-07 (#41): a shutdown whose jz_hibernate() loop ended in a hard
+# lockup panic is POWER_OFF: no crash files, no notice.
+setup 2
+rm -rf "$L/crash"; rm -f "$N"
+cp "$C.freeze" "$WORK/ps/console-ramoops-0"
+printf 'Panic#1 Part1\njz_hibernate:We should NOT come here.00000001\nKernel panic - not syncing: Hard LOCKUP\n' > "$WORK/ps/dmesg-ramoops-0"
+collect
+grep -q '^REASON=POWER_OFF$' "$WORK/run/last-reset" && pass "shutdown panic: REASON=POWER_OFF" || fail "shutdown panic: $(cat "$WORK/run/last-reset" 2>&1)"
+! ls "$L/crash" 2>/dev/null | grep -q . && pass "shutdown panic: nothing kept as a crash" || fail "shutdown panic kept: $(ls "$L/crash")"
+[ ! -e "$N" ] && pass "shutdown panic: no notice" || fail "shutdown panic: notice written"
+
+# Switched off and on by hand: evidence kept under POWER_CYCLED.
+setup 1
+rm -rf "$L/crash"
+cp "$C.freeze" "$WORK/ps/console-ramoops-0"
+collect
+grep -q '^REASON=POWER_CYCLED$' "$WORK/run/last-reset" && pass "power cycled: REASON=POWER_CYCLED" || fail "power cycled: $(cat "$WORK/run/last-reset" 2>&1)"
+ls "$L/crash" | grep -q -- '-POWER_CYCLED-console-ramoops-0.txt$' && pass "power cycled: the surviving log is kept" || fail "power cycled: $(ls "$L/crash" 2>&1)"
+
+# The reset PC (kernel nebulaos_resetpc): in last-reset, the history and
+# next to a freeze's files.
+setup 2
+rm -rf "$L/crash"
+cp "$C.freeze" "$WORK/ps/console-ramoops-0"
+printf '# CP0 ErrorEPC at boot\ncpu0 errorepc=0x8001a2b4 kernel __delay+0x14/0x20\ncpu1 errorepc=0xbfc00000 other 0xbfc00000\n' > "$WORK/proc/nebulaos_resetpc"
+NEBULAOS_RESETPC="$WORK/proc/nebulaos_resetpc" collect
+grep -q '^RESET_PC_CPU0=0x8001a2b4 kernel __delay+0x14/0x20$' "$WORK/run/last-reset" && pass "reset pc: cpu0 in last-reset" || fail "reset pc: $(cat "$WORK/run/last-reset")"
+grep -q '^RESET_PC_CPU1=0xbfc00000 other' "$WORK/run/last-reset" && pass "reset pc: cpu1 in last-reset" || fail "reset pc cpu1"
+tail -n 1 "$L/reset-history.log" | grep -q 'reset_pc0=0x8001a2b4:__delay+0x14/0x20' && pass "reset pc: in the history line" || fail "reset pc history: $(tail -n 1 "$L/reset-history.log")"
+grep -q '^cpu0 errorepc=0x8001a2b4' "$L/crash/"*-FREEZE-resetpc.txt 2>/dev/null && pass "reset pc: kept with the freeze" || fail "reset pc not kept: $(ls "$L/crash")"
 
 # 1.0.2: a panic from the watchdog pre-timeout handler is a FREEZE whose
 # state was dumped - kept, and named FREEZE, not CRASH.
