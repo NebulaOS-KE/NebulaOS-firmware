@@ -310,5 +310,93 @@ class RetractionAndFactorTests(unittest.TestCase):
         lines = self.run_start({"RETRACT_LENGTH": "0.8"})
         self.assertIn('RESPOND MSG="Firmware retraction from the slicer: RETRACT_LENGTH=0.8"', lines)
 
+class PurgePlacementTests(unittest.TestCase):
+    """#45 (1.0.6): the purge line goes in a free strip beside the print, never into it."""
+
+    KEYS = ("purge_height", "tip_distance", "purge_margin", "purge_amount", "flow_rate",
+            "smart_park_height", "line_purge_z_hop", "line_purge_retract",
+            "line_purge_retract_speed", "purge_min_gap", "purge_edge", "bed_x_max", "bed_y_max")
+
+    def ctx(self, boxes):
+        kamp = Obj({k: float(variable("_KAMP_Settings", k)) for k in self.KEYS})
+        objs = [{"polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]} for x0, y0, x1, y1 in boxes]
+        self.info = []
+        return dict(printer=Obj({
+            "gcode_macro _KAMP_Settings": kamp,
+            "toolhead": Obj({"max_velocity": 500.0}),
+            "exclude_object": Obj({"objects": objs}),
+        }), action_respond_info=lambda msg: self.info.append(msg) or "")
+
+    def r(self, name, boxes):
+        # Klipper's config reader drops inline "# ..." comments; so do we here
+        return [l.split("#")[0].strip() for l in render(name, **self.ctx(boxes))]
+
+    def purge(self, boxes):
+        lines = self.r("_LINE_PURGE", boxes)
+        return lines, self.info
+
+    @staticmethod
+    def coord(lines, prefix, axis):
+        line = [l for l in lines if l.startswith(prefix) and (" %s" % axis) in l][0]
+        return float(re.search(r"%s(-?[0-9.]+)" % axis, line).group(1))
+
+    def test_small_print_purges_in_front_as_before(self):
+        lines, info = self.purge([(80, 80, 140, 140)])
+        # 15 mm in front of the print, centred on it along X
+        self.assertIn("G0 X86.0 Y65.0", lines)
+        self.assertIn("G1 X134.0 E48.0 F144.0", lines)
+        self.assertIn("front", info[0])
+
+    def test_reporter_print_45_goes_in_the_middle_of_the_front_strip(self):
+        # ukiduki1's plate: objects X 6.05..213.95, Y 14.50..205.50; the old macro
+        # clamped the line to X=0, 6 mm from the print, into its outline.
+        lines, info = self.purge([(6.04716, 14.502, 213.953, 205.498)])
+        y = self.coord(lines, "G0 X", "Y")
+        self.assertAlmostEqual(y, 7.251, places=2)
+        self.assertGreaterEqual(y - 2.5, 0)          # the ~5 mm line stays on the plate
+        self.assertLessEqual(y + 2.5, 14.502)         # and off the print
+        xs = [self.coord(lines, p, "X") for p in ("G0 X", "G1 X", "G0 X")]
+        self.assertTrue(all(5 <= x <= 215 for x in xs), xs)
+
+    def test_no_room_anywhere_only_primes(self):
+        lines, info = self.purge([(4, 6, 216, 214)])
+        self.assertIn("No room for a purge line", info[0])
+        self.assertFalse([l for l in lines if l.startswith("G1 X") or l.startswith("G1 Y")])
+        self.assertIn("G1 E7.0 F144.0", lines)
+        self.assertFalse([l for l in lines if l.startswith("G0 Z0.5")])  # never down to the bed
+
+    def test_narrow_front_uses_widest_other_side(self):
+        # 5 mm in front, 60 mm behind: the line goes behind the print
+        lines, info = self.purge([(20, 5, 200, 160)])
+        self.assertIn("back", info[0])
+        y = self.coord(lines, "G0 X", "Y")
+        self.assertAlmostEqual(y, 175.0)
+        self.assertIn("G1 X134.0 E48.0 F144.0", lines)
+
+    def test_left_side_runs_along_y_inside_the_bed(self):
+        lines, info = self.purge([(40, 2, 215, 218)])
+        self.assertIn("left", info[0])
+        self.assertIn("G0 X25.0 Y86.0", lines)
+        self.assertIn("G1 Y134.0 E48.0 F144.0", lines)
+
+    def test_line_end_and_string_break_stay_on_the_bed(self):
+        lines, info = self.purge([(190, 100, 214, 140)])   # print near the right edge
+        end = self.coord([l for l in lines if l.startswith("G0 X") and "Y" not in l], "G0 X", "X")
+        self.assertLessEqual(end, 215.0)
+
+    def test_without_objects_left_edge_as_before(self):
+        lines, info = self.purge([])
+        self.assertIn("left", info[0])
+        self.assertIn("G0 X5.0 Y86.0", lines)
+
+    def test_smart_park_parks_over_the_purge_start(self):
+        boxes = [(6.04716, 14.502, 213.953, 205.498)]
+        purge = self.r("_LINE_PURGE", boxes)
+        park = self.r("_SMART_PARK", boxes)
+        start = [l for l in purge if l.startswith("G0 X")][0]
+        self.assertIn(start, park)
+        self.assertIn("G0 Z10.0", park)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
