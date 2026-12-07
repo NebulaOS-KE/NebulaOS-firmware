@@ -78,8 +78,9 @@ START_END_PARAMS = Obj({
 })
 
 
-def start_ctx(switch_value):
+def start_ctx(switch_value, precise=0):
     return Obj({
+        "output_pin Precise_Bed_Mesh": Obj({"value": precise}),
         "gcode_macro END_PRINT": Obj({"started_cooldown": False}),
         "gcode_macro _CLIENT_VARIABLE": Obj({"runout_sensor": ""}),
         "gcode_macro _START_END_PARAMS": START_END_PARAMS,
@@ -253,6 +254,83 @@ class StartStepTests(unittest.TestCase):
         self.assertIn("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=soak_seconds VALUE={total_time}",
                       macro("_WARP_STABILISE"))
         self.assertEqual(variable("START_PRINT", "step"), '""')
+
+
+MACHINE_CFG = os.path.join(os.path.dirname(PRINT_CFG), "machine.cfg")
+PRECISE_ARGS = ("SAMPLES=2 SAMPLES_RESULT=average SAMPLES_TOLERANCE=0.050 "
+                "SAMPLES_TOLERANCE_RETRIES=2")
+
+
+class PreciseMeshTests(unittest.TestCase):
+    """#37 (2026-12-07): the "Precise bed mesh" printer setting."""
+
+    def precise_var(self, lines):
+        v = [l for l in lines if l.startswith("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=precise_mesh")]
+        self.assertEqual(len(v), 1, lines)
+        return int(v[0].rsplit("=", 1)[1])
+
+    def start(self, switch, extra=None):
+        params = {"BED_TEMP": "60"}
+        params.update(extra or {})
+        raw = " ".join("%s=%s" % kv for kv in params.items())
+        return render("START_PRINT", params=params, rawparams=raw,
+                      printer=start_ctx(0, precise=switch))
+
+    def test_switch_starts_off_and_is_remembered(self):
+        self.assertIn("value: 0", section("output_pin Precise_Bed_Mesh"))
+        with open(PRINT_CFG) as f:
+            self.assertIn("[nebulaos_precise_mesh]", f.read().splitlines())
+        self.assertEqual(variable("START_PRINT", "precise_mesh"), "0")
+
+    def test_switch_decides_without_a_slicer_parameter(self):
+        self.assertEqual(self.precise_var(self.start(0)), 0)
+        self.assertEqual(self.precise_var(self.start(1)), 1)
+
+    def test_slicer_parameter_wins_for_one_print(self):
+        self.assertEqual(self.precise_var(self.start(0, {"PRECISE_MESH": "1"})), 1)
+        self.assertEqual(self.precise_var(self.start(1, {"PRECISE_MESH": "0"})), 0)
+
+    def test_decided_before_the_mesh_step(self):
+        lines = self.start(1)
+        i = [n for n, l in enumerate(lines) if "VARIABLE=precise_mesh" in l][0]
+        self.assertLess(i, lines.index("_START_PRINT_BED_MESH BED_TEMP=60"))
+        self.assertEqual(steps(lines), ["preparing", "heating_bed", "mesh", "heating_nozzle",
+                                        "purge", ""])
+
+    def mesh(self, precise, extension=True, objects=True):
+        printer = Obj({
+            "configfile": Obj({"settings": {"bed_mesh": {}}, "config": Obj({
+                "stepper_x": Obj({"position_max": "221"}),
+                "stepper_y": Obj({"position_max": "223"})})}),
+            "gcode_macro START_PRINT": Obj({"precise_mesh": precise}),
+            "gcode_macro _START_END_PARAMS": START_END_PARAMS,
+            "exclude_object": Obj({"objects": [Obj({"polygon": [[90, 90], [110, 110]]})]
+                                   if objects else []}),
+        })
+        if extension:
+            printer["nebulaos_precise_mesh"] = Obj({"precise_args": PRECISE_ARGS,
+                                                    "probe_args": ""})
+        lines = render("_START_PRINT_BED_MESH", params={}, printer=printer)
+        cal = [l for l in lines if l.startswith("BED_MESH_CALIBRATE")]
+        self.assertEqual(len(cal), 1, lines)
+        return cal[0]
+
+    def test_precise_mesh_adds_the_double_tap(self):
+        self.assertTrue(self.mesh(1).endswith("START_PRINT=1 " + PRECISE_ARGS), self.mesh(1))
+        self.assertTrue(self.mesh(1, objects=False).endswith(PRECISE_ARGS))
+
+    def test_normal_mesh_unchanged(self):
+        self.assertEqual(self.mesh(0), "BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1")
+
+    def test_without_the_extension_a_normal_mesh(self):
+        self.assertNotIn("SAMPLES", self.mesh(1, extension=False))
+
+    def test_mesh_travel_250_for_every_mesh(self):
+        cfg = configparser.RawConfigParser(strict=False, inline_comment_prefixes=("#",))
+        with open(MACHINE_CFG) as f:
+            text = "\n".join(l for l in f.read().splitlines() if not l.startswith("#*#"))
+        cfg.read_string(text)
+        self.assertEqual(cfg.get("bed_mesh", "speed"), "250")
 
 
 class RetractionAndFactorTests(unittest.TestCase):
