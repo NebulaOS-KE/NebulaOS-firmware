@@ -99,6 +99,29 @@ reset; mkdir -p "$W/data"
 	&& grep -q "$W/run/dropbear_ed25519_host_key" "$W/dropbear.conf" && pass \
 	|| fail "fallback: $(cat "$W/calls")"
 
+# #38: root's SSH folder (~/.ssh links here) is created with mode 700 when
+# the data partition is writable; an existing authorized_keys is set to 600;
+# the host-key result (env file) does not change.
+reset; device_keys "$W/data/nebulaos/system/dropbear"; run46
+U="$W/data/nebulaos/system/ssh"
+[ -d "$U" ] && [ "$(stat -c %a "$U")" = 700 ] && pass || fail "#38: ssh folder missing or mode $(stat -c %a "$U" 2>&1)"
+cp "$W/dropbear.conf" "$W/env-before"
+echo "ssh-ed25519 AAAAtest user@pc" > "$U/authorized_keys"; chmod 666 "$U/authorized_keys"; chmod 777 "$U"
+run46
+[ "$(stat -c %a "$U")" = 700 ] && [ "$(stat -c %a "$U/authorized_keys")" = 600 ] && pass 	|| fail "#38: modes not fixed: dir $(stat -c %a "$U") file $(stat -c %a "$U/authorized_keys")"
+[ "$(cat "$U/authorized_keys")" = "ssh-ed25519 AAAAtest user@pc" ] && pass || fail "#38: authorized_keys content changed"
+cmp -s "$W/env-before" "$W/dropbear.conf" && pass || fail "#38: host-key env changed: $(cat "$W/dropbear.conf")"
+# no data partition: no folder, host keys as before
+reset; mkdir -p "$W/data"; device_keys "$W/partition/nebulaos/system/dropbear"
+(PARTITION="$W/partition"; export PARTITION; run46)
+[ ! -e "$W/data/nebulaos/system/ssh" ] && grep -q "$W/run/dropbear_rsa_host_key" "$W/dropbear.conf" && pass \
+	|| fail "#38: not mounted: ssh folder created or host keys broken"
+# the image links /root/.ssh there (post-build) and 06-verify checks it
+grep -q 'ln -s /usr/data/nebulaos/system/ssh "$TARGET_DIR/root/.ssh"' "$ROOT/scripts/build/nebulaos-post-build.sh" && pass || fail "#38: post-build does not link /root/.ssh"
+grep -q '"/usr/data/nebulaos/system/ssh"' "$ROOT/scripts/build/06-verify.sh" && pass || fail "#38: 06-verify does not check /root/.ssh"
+# a clean reset removes the keys (system/ssh is not kept)
+! grep -E '^ *NCR_KEEP=.*system/ssh' "$ROOT/scripts/build/overlay/usr/libexec/nebulaos/nebulaos-clean-reset" >/dev/null && pass || fail "#38: clean reset keeps system/ssh"
+
 # wiring
 [ -x "$EARLY" ] && pass || fail "S02nebulaos-early-ssh missing or not executable"
 first=$(cd "$INIT" && ls | grep -n -x -e S01wifi -e S02nebulaos-early-ssh -e S02nebulaos-namespace | cut -d: -f2 | tr '\n' ' ')

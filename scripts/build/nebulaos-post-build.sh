@@ -170,3 +170,15 @@ BR_VERSION=$(sed -n 's/^VERSION_ID=//p' "$TARGET_DIR/usr/lib/os-release" 2>/dev/
 chmod 644 "$TARGET_DIR/usr/lib/os-release"
 ln -sf ../usr/lib/os-release "$TARGET_DIR/etc/os-release"
 echo "== post-build: /etc/os-release -> NebulaOS $NOS_VERSION =="
+
+# #38 (1.0.6): root's ~/.ssh lives on the data partition, so SSH key login
+# works with the usual tools (ssh-copy-id writes ~/.ssh/authorized_keys) and
+# the keys survive reboots, updates and slot switches. /root itself stays on
+# the read-only squashfs. S46nebulaos-dropbear-keys creates the target folder
+# (mode 700) at boot; without a writable data partition the link dangles and
+# dropbear falls back to password login. Not -D: tools write ~/.ssh, and
+# dropbear checks every parent of a -D folder up to /.
+rm -rf "$TARGET_DIR/root/.ssh"
+mkdir -p "$TARGET_DIR/root"
+ln -s /usr/data/nebulaos/system/ssh "$TARGET_DIR/root/.ssh"
+echo "== post-build: /root/.ssh -> /usr/data/nebulaos/system/ssh =="

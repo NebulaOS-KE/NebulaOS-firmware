@@ -78,8 +78,9 @@ START_END_PARAMS = Obj({
 })
 
 
-def start_ctx(switch_value):
+def start_ctx(switch_value, precise=0):
     return Obj({
+        "output_pin Precise_Bed_Mesh": Obj({"value": precise}),
         "gcode_macro END_PRINT": Obj({"started_cooldown": False}),
         "gcode_macro _CLIENT_VARIABLE": Obj({"runout_sensor": ""}),
         "gcode_macro _START_END_PARAMS": START_END_PARAMS,
@@ -255,6 +256,83 @@ class StartStepTests(unittest.TestCase):
         self.assertEqual(variable("START_PRINT", "step"), '""')
 
 
+MACHINE_CFG = os.path.join(os.path.dirname(PRINT_CFG), "machine.cfg")
+PRECISE_ARGS = ("SAMPLES=2 SAMPLES_RESULT=average SAMPLES_TOLERANCE=0.050 "
+                "SAMPLES_TOLERANCE_RETRIES=2")
+
+
+class PreciseMeshTests(unittest.TestCase):
+    """#37 (2026-12-07): the "Precise bed mesh" printer setting."""
+
+    def precise_var(self, lines):
+        v = [l for l in lines if l.startswith("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=precise_mesh")]
+        self.assertEqual(len(v), 1, lines)
+        return int(v[0].rsplit("=", 1)[1])
+
+    def start(self, switch, extra=None):
+        params = {"BED_TEMP": "60"}
+        params.update(extra or {})
+        raw = " ".join("%s=%s" % kv for kv in params.items())
+        return render("START_PRINT", params=params, rawparams=raw,
+                      printer=start_ctx(0, precise=switch))
+
+    def test_switch_starts_off_and_is_remembered(self):
+        self.assertIn("value: 0", section("output_pin Precise_Bed_Mesh"))
+        with open(PRINT_CFG) as f:
+            self.assertIn("[nebulaos_precise_mesh]", f.read().splitlines())
+        self.assertEqual(variable("START_PRINT", "precise_mesh"), "0")
+
+    def test_switch_decides_without_a_slicer_parameter(self):
+        self.assertEqual(self.precise_var(self.start(0)), 0)
+        self.assertEqual(self.precise_var(self.start(1)), 1)
+
+    def test_slicer_parameter_wins_for_one_print(self):
+        self.assertEqual(self.precise_var(self.start(0, {"PRECISE_MESH": "1"})), 1)
+        self.assertEqual(self.precise_var(self.start(1, {"PRECISE_MESH": "0"})), 0)
+
+    def test_decided_before_the_mesh_step(self):
+        lines = self.start(1)
+        i = [n for n, l in enumerate(lines) if "VARIABLE=precise_mesh" in l][0]
+        self.assertLess(i, lines.index("_START_PRINT_BED_MESH BED_TEMP=60"))
+        self.assertEqual(steps(lines), ["preparing", "heating_bed", "mesh", "heating_nozzle",
+                                        "purge", ""])
+
+    def mesh(self, precise, extension=True, objects=True):
+        printer = Obj({
+            "configfile": Obj({"settings": {"bed_mesh": {}}, "config": Obj({
+                "stepper_x": Obj({"position_max": "221"}),
+                "stepper_y": Obj({"position_max": "223"})})}),
+            "gcode_macro START_PRINT": Obj({"precise_mesh": precise}),
+            "gcode_macro _START_END_PARAMS": START_END_PARAMS,
+            "exclude_object": Obj({"objects": [Obj({"polygon": [[90, 90], [110, 110]]})]
+                                   if objects else []}),
+        })
+        if extension:
+            printer["nebulaos_precise_mesh"] = Obj({"precise_args": PRECISE_ARGS,
+                                                    "probe_args": ""})
+        lines = render("_START_PRINT_BED_MESH", params={}, printer=printer)
+        cal = [l for l in lines if l.startswith("BED_MESH_CALIBRATE")]
+        self.assertEqual(len(cal), 1, lines)
+        return cal[0]
+
+    def test_precise_mesh_adds_the_double_tap(self):
+        self.assertTrue(self.mesh(1).endswith("START_PRINT=1 " + PRECISE_ARGS), self.mesh(1))
+        self.assertTrue(self.mesh(1, objects=False).endswith(PRECISE_ARGS))
+
+    def test_normal_mesh_unchanged(self):
+        self.assertEqual(self.mesh(0), "BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1")
+
+    def test_without_the_extension_a_normal_mesh(self):
+        self.assertNotIn("SAMPLES", self.mesh(1, extension=False))
+
+    def test_mesh_travel_250_for_every_mesh(self):
+        cfg = configparser.RawConfigParser(strict=False, inline_comment_prefixes=("#",))
+        with open(MACHINE_CFG) as f:
+            text = "\n".join(l for l in f.read().splitlines() if not l.startswith("#*#"))
+        cfg.read_string(text)
+        self.assertEqual(cfg.get("bed_mesh", "speed"), "250")
+
+
 class RetractionAndFactorTests(unittest.TestCase):
     """1.0.2: START_PRINT resets speed/flow and takes the slicer's firmware
     retraction values."""
@@ -309,6 +387,94 @@ class RetractionAndFactorTests(unittest.TestCase):
     def test_logged_for_support(self):
         lines = self.run_start({"RETRACT_LENGTH": "0.8"})
         self.assertIn('RESPOND MSG="Firmware retraction from the slicer: RETRACT_LENGTH=0.8"', lines)
+
+class PurgePlacementTests(unittest.TestCase):
+    """#45 (1.0.6): the purge line goes in a free strip beside the print, never into it."""
+
+    KEYS = ("purge_height", "tip_distance", "purge_margin", "purge_amount", "flow_rate",
+            "smart_park_height", "line_purge_z_hop", "line_purge_retract",
+            "line_purge_retract_speed", "purge_min_gap", "purge_edge", "bed_x_max", "bed_y_max")
+
+    def ctx(self, boxes):
+        kamp = Obj({k: float(variable("_KAMP_Settings", k)) for k in self.KEYS})
+        objs = [{"polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]} for x0, y0, x1, y1 in boxes]
+        self.info = []
+        return dict(printer=Obj({
+            "gcode_macro _KAMP_Settings": kamp,
+            "toolhead": Obj({"max_velocity": 500.0}),
+            "exclude_object": Obj({"objects": objs}),
+        }), action_respond_info=lambda msg: self.info.append(msg) or "")
+
+    def r(self, name, boxes):
+        # Klipper's config reader drops inline "# ..." comments; so do we here
+        return [l.split("#")[0].strip() for l in render(name, **self.ctx(boxes))]
+
+    def purge(self, boxes):
+        lines = self.r("_LINE_PURGE", boxes)
+        return lines, self.info
+
+    @staticmethod
+    def coord(lines, prefix, axis):
+        line = [l for l in lines if l.startswith(prefix) and (" %s" % axis) in l][0]
+        return float(re.search(r"%s(-?[0-9.]+)" % axis, line).group(1))
+
+    def test_small_print_purges_in_front_as_before(self):
+        lines, info = self.purge([(80, 80, 140, 140)])
+        # 15 mm in front of the print, centred on it along X
+        self.assertIn("G0 X86.0 Y65.0", lines)
+        self.assertIn("G1 X134.0 E48.0 F144.0", lines)
+        self.assertIn("front", info[0])
+
+    def test_reporter_print_45_goes_in_the_middle_of_the_front_strip(self):
+        # ukiduki1's plate: objects X 6.05..213.95, Y 14.50..205.50; the old macro
+        # clamped the line to X=0, 6 mm from the print, into its outline.
+        lines, info = self.purge([(6.04716, 14.502, 213.953, 205.498)])
+        y = self.coord(lines, "G0 X", "Y")
+        self.assertAlmostEqual(y, 7.251, places=2)
+        self.assertGreaterEqual(y - 2.5, 0)          # the ~5 mm line stays on the plate
+        self.assertLessEqual(y + 2.5, 14.502)         # and off the print
+        xs = [self.coord(lines, p, "X") for p in ("G0 X", "G1 X", "G0 X")]
+        self.assertTrue(all(5 <= x <= 215 for x in xs), xs)
+
+    def test_no_room_anywhere_only_primes(self):
+        lines, info = self.purge([(4, 6, 216, 214)])
+        self.assertIn("No room for a purge line", info[0])
+        self.assertFalse([l for l in lines if l.startswith("G1 X") or l.startswith("G1 Y")])
+        self.assertIn("G1 E7.0 F144.0", lines)
+        self.assertFalse([l for l in lines if l.startswith("G0 Z0.5")])  # never down to the bed
+
+    def test_narrow_front_uses_widest_other_side(self):
+        # 5 mm in front, 60 mm behind: the line goes behind the print
+        lines, info = self.purge([(20, 5, 200, 160)])
+        self.assertIn("back", info[0])
+        y = self.coord(lines, "G0 X", "Y")
+        self.assertAlmostEqual(y, 175.0)
+        self.assertIn("G1 X134.0 E48.0 F144.0", lines)
+
+    def test_left_side_runs_along_y_inside_the_bed(self):
+        lines, info = self.purge([(40, 2, 215, 218)])
+        self.assertIn("left", info[0])
+        self.assertIn("G0 X25.0 Y86.0", lines)
+        self.assertIn("G1 Y134.0 E48.0 F144.0", lines)
+
+    def test_line_end_and_string_break_stay_on_the_bed(self):
+        lines, info = self.purge([(190, 100, 214, 140)])   # print near the right edge
+        end = self.coord([l for l in lines if l.startswith("G0 X") and "Y" not in l], "G0 X", "X")
+        self.assertLessEqual(end, 215.0)
+
+    def test_without_objects_left_edge_as_before(self):
+        lines, info = self.purge([])
+        self.assertIn("left", info[0])
+        self.assertIn("G0 X5.0 Y86.0", lines)
+
+    def test_smart_park_parks_over_the_purge_start(self):
+        boxes = [(6.04716, 14.502, 213.953, 205.498)]
+        purge = self.r("_LINE_PURGE", boxes)
+        park = self.r("_SMART_PARK", boxes)
+        start = [l for l in purge if l.startswith("G0 X")][0]
+        self.assertIn(start, park)
+        self.assertIn("G0 Z10.0", park)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
