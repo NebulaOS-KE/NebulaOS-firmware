@@ -32,6 +32,12 @@ DROPBEAR_ENV_FILE="${NEBULAOS_DROPBEAR_ENV_FILE:-/var/run/dropbear.conf}"
 # file is gone - on ke-dev a supervised repair unmounted /usr/data and every
 # later connection showed another host key (refused by pinned clients).
 RUN_KEY_DIR="${NEBULAOS_DROPBEAR_RUN_DIR:-/var/run/nebulaos-dropbear-keys}"
+# #38 (1.0.6): root's SSH folder. /root is on the read-only squashfs; the image
+# links /root/.ssh to this folder (nebulaos-post-build.sh), so ssh-copy-id,
+# WinSCP and friends write ~/.ssh/authorized_keys as usual and the keys are
+# kept across reboots, updates and slot switches. A clean reset removes the
+# folder (it is not in nebulaos-clean-reset's keep list), like the password.
+USER_SSH_DIR="$NEBULAOS_ROOT/system/ssh"
 
 log() {
 	echo "S46nebulaos-dropbear-keys: $1"
@@ -93,8 +99,27 @@ copy_keys_from_data_partition() {
 	return $_ok
 }
 
+# #38: dropbear refuses keys whose folder or file is writable by others
+# (checkpubkeyperms walks ~/.ssh/authorized_keys, ~/.ssh and ~; stat follows
+# the /root/.ssh link). Create the folder and keep the modes right. Never
+# fails the script: host keys come first. With the data partition missing or
+# read-only nothing is done: the link dangles, key login is unavailable and
+# password login works as before.
+prepare_user_ssh_dir() {
+	mkdir -p "$USER_SSH_DIR" 2>/dev/null || { log "WARNING: could not create $USER_SSH_DIR - SSH key login unavailable this boot"; return 0; }
+	chown 0:0 "$USER_SSH_DIR" 2>/dev/null
+	chmod 700 "$USER_SSH_DIR" 2>/dev/null
+	if [ -f "$USER_SSH_DIR/authorized_keys" ]; then
+		chown 0:0 "$USER_SSH_DIR/authorized_keys" 2>/dev/null
+		chmod 600 "$USER_SSH_DIR/authorized_keys" 2>/dev/null
+		log "SSH key login: $(grep -c '^[^#]' "$USER_SSH_DIR/authorized_keys" 2>/dev/null || echo 0) key(s) in $USER_SSH_DIR/authorized_keys"
+	fi
+	return 0
+}
+
 start() {
 	if persistent_storage_writable; then
+		prepare_user_ssh_dir
 		key_dir="$PERSISTENT_KEY_DIR"
 		log "using persistent host keys at $key_dir"
 	elif persistent_keys_readable; then

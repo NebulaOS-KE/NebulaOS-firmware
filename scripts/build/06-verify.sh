@@ -1792,6 +1792,15 @@ if debugfs -R "cat /usr/bin/passwd" ${IMAGES}/rootfs.ext2 2>/dev/null | grep -q 
 else
 	echo "MISS /usr/bin/passwd is not the NebulaOS wrapper - passwd cannot change root's password"
 fi
+# #38 (1.0.6): root's ~/.ssh is a link to persistent storage (SSH key login)
+_rootssh=$(debugfs -R "stat /root/.ssh" ${IMAGES}/rootfs.ext2 2>/dev/null)
+case "$_rootssh" in
+	*"Type: symlink"*"/usr/data/nebulaos/system/ssh"*)
+		echo "OK   /root/.ssh links to /usr/data/nebulaos/system/ssh (SSH key login, #38)" ;;
+	*)
+		echo "FATAL: /root/.ssh is not the link to /usr/data/nebulaos/system/ssh (#38)" >&2
+		exit 1 ;;
+esac
 if debugfs -R "stat /opt/nebulascreen/thumbnails" ${IMAGES}/rootfs.ext2 2>/dev/null | grep -q "Type: symlink"; then
 	echo "OK   /opt/nebulascreen/thumbnails is a symlink to persistent storage"
 else
