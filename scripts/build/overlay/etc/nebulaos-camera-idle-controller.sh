@@ -75,18 +75,41 @@ nebulaos_camera_idle_requested_mode() {
 # exists on the given local port. False (exit 1) if none. Exit 2 if
 # /proc/net/tcp can't be read at all (treated as "unknown" by callers,
 # never silently as "no viewer").
+#
+# #41 (2026-12-08): the loop starts no process per tick except the curl
+# calls it needs (pause/resume): /proc/net/tcp is scanned with the shell's
+# own read (no awk), the port's hex form is computed without a printf
+# subshell, the tick runs without a subshell, the state file is written
+# only when the state changes, and the wait is a `read -t` on a private
+# FIFO (no sleep). The #41 freeze recordings tie the freezes to process
+# starts.
 nebulaos_camera_has_established_connection() {
 	port="${1:-$NEBULAOS_CAMERA_IDLE_PORT}"
-	proc_net_tcp="${2:-/proc/net/tcp}"
+	proc_net_tcp="${2:-${NEBULAOS_CAMERA_IDLE_PROC_NET_TCP:-/proc/net/tcp}}"
 	[ -r "$proc_net_tcp" ] || return 2
-	port_hex=$(printf '%04X' "$port")
-	awk -v port_hex="$port_hex" '
-		NR > 1 {
-			split($2, local, ":")
-			if (local[2] == port_hex && $4 == "01") { found=1; exit }
-		}
-		END { exit !found }
-	' "$proc_net_tcp"
+	nebulaos_camera_port_hex "$port" || return 2
+	# Header line: its 4th field is "st", never "01".
+	while read -r _sl _la _ra _st _rest; do
+		[ "$_st" = 01 ] || continue
+		case "$_la" in *:"$_cam_port_hex") return 0 ;; esac
+	done < "$proc_net_tcp"
+	return 1
+}
+
+# Sets _cam_port_hex to the port as /proc/net/tcp writes it: 4 upper-case
+# hex digits (8080 -> 1F90). Returns 1 for anything but a plain number.
+nebulaos_camera_port_hex() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	_n=$1 _cam_port_hex=
+	for _i in 1 2 3 4; do
+		case $((_n % 16)) in
+			10) _x=A ;; 11) _x=B ;; 12) _x=C ;; 13) _x=D ;; 14) _x=E ;; 15) _x=F ;;
+			*) _x=$((_n % 16)) ;;
+		esac
+		_cam_port_hex=$_x$_cam_port_hex
+		_n=$((_n / 16))
+	done
+	return 0
 }
 
 nebulaos_camera_call_endpoint() {
@@ -138,7 +161,11 @@ nebulaos_camera_idle_read_state() {
 nebulaos_camera_idle_write_state() {
 	state_file="${1:-$NEBULAOS_CAMERA_IDLE_STATE_FILE}"
 	value="$2"
-	mkdir -p "$(dirname "$state_file")" 2>/dev/null
+	case "$state_file" in
+		*/*) _sd=${state_file%/*}; [ -n "$_sd" ] || _sd=/ ;;
+		*) _sd=. ;;
+	esac
+	[ -d "$_sd" ] || mkdir -p "$_sd" 2>/dev/null
 	printf '%s' "$value" > "$state_file" 2>/dev/null
 }
 
@@ -152,7 +179,15 @@ nebulaos_camera_idle_write_state() {
 # way other qualification controllers in this project fake their own
 # external commands. Prints the new "state idle_samples" as two
 # space-separated fields on stdout.
+#
+# nebulaos_camera_idle_tick_vars is the same tick without a subshell: it
+# leaves the result in CAM_STATE / CAM_IDLE (the loop uses it; #41).
 nebulaos_camera_idle_tick() {
+	nebulaos_camera_idle_tick_vars "$@"
+	printf '%s %s' "$CAM_STATE" "$CAM_IDLE"
+}
+
+nebulaos_camera_idle_tick_vars() {
 	state="$1"
 	idle_samples="$2"
 	has_viewer="$3"
@@ -190,7 +225,44 @@ nebulaos_camera_idle_tick() {
 			nebulaos_camera_pause >/dev/null 2>&1 || true
 		fi
 	fi
-	printf '%s %s' "$state" "$idle_samples"
+	CAM_STATE=$state CAM_IDLE=$idle_samples
+}
+
+# The wait between ticks without a process (#41): a FIFO opened read-write
+# on fd 7 and unlinked at once; nothing writes to it and this shell holds it
+# open for writing, so `read -t` on it only ever times out. BusyBox read
+# polls, so a TERM runs the trap at once (with `sleep` it ran only after the
+# sleep). Without the FIFO the loop falls back to `sleep`.
+CAM_WAIT_FD=
+nebulaos_camera_idle_wait_init() {
+	_cd="${NEBULAOS_CAMERA_IDLE_RUN_DIR:-/run/nebulaos}"
+	_cf="$_cd/camera-idle.$$.fifo"
+	mkdir -p "$_cd" 2>/dev/null
+	rm -f "$_cf" 2>/dev/null
+	mkfifo -m 600 "$_cf" 2>/dev/null || return 1
+	# `command`: a failed open must not end the shell (exec is special)
+	command exec 7<>"$_cf" 2>/dev/null && CAM_WAIT_FD=7
+	rm -f "$_cf" 2>/dev/null
+	[ -n "$CAM_WAIT_FD" ]
+}
+
+nebulaos_camera_idle_wait() {
+	if [ -n "$CAM_WAIT_FD" ]; then
+		read -r -t "$1" _cam_none <&7 2>/dev/null
+		return 0
+	fi
+	sleep "$1"
+}
+
+# A poll interval `read -t` and `sleep` both accept, not zero: a plain
+# decimal number of seconds (anything else would make the wait return at
+# once and the loop spin).
+nebulaos_camera_idle_valid_interval() {
+	case "$1" in
+		''|.|*[!0-9.]*|*.*.*) return 1 ;;
+		*[1-9]*) return 0 ;;
+	esac
+	return 1
 }
 
 # The real, long-running loop. Always resumes on the way out (graceful
@@ -208,6 +280,12 @@ nebulaos_camera_idle_run_loop() {
 	state=$(nebulaos_camera_idle_read_state)
 	idle_samples=0
 	trap 'nebulaos_camera_resume_with_retry || true; exit 0' TERM INT
+	if ! nebulaos_camera_idle_valid_interval "$NEBULAOS_CAMERA_IDLE_POLL_INTERVAL"; then
+		echo "nebulaos-camera-idle: poll interval '$NEBULAOS_CAMERA_IDLE_POLL_INTERVAL' is not a positive number of seconds - using 5" >&2
+		NEBULAOS_CAMERA_IDLE_POLL_INTERVAL=5
+	fi
+	nebulaos_camera_idle_wait_init || echo "nebulaos-camera-idle: no wait FIFO - falling back to sleep" >&2
+	written=
 	while true; do
 		conn_result=0
 		nebulaos_camera_has_established_connection || conn_result=$?
@@ -216,10 +294,12 @@ nebulaos_camera_idle_run_loop() {
 			1) has_viewer=no ;;
 			*) has_viewer=no ;;  # /proc/net/tcp unreadable - treat cautiously as no viewer, do not crash the loop
 		esac
-		result=$(nebulaos_camera_idle_tick "$state" "$idle_samples" "$has_viewer")
-		state=${result%% *}
-		idle_samples=${result##* }
-		nebulaos_camera_idle_write_state "$NEBULAOS_CAMERA_IDLE_STATE_FILE" "$state"
-		sleep "$NEBULAOS_CAMERA_IDLE_POLL_INTERVAL"
+		nebulaos_camera_idle_tick_vars "$state" "$idle_samples" "$has_viewer"
+		state=$CAM_STATE
+		idle_samples=$CAM_IDLE
+		if [ "$state" != "$written" ] || [ ! -e "$NEBULAOS_CAMERA_IDLE_STATE_FILE" ]; then
+			nebulaos_camera_idle_write_state "$NEBULAOS_CAMERA_IDLE_STATE_FILE" "$state" && written=$state
+		fi
+		nebulaos_camera_idle_wait "$NEBULAOS_CAMERA_IDLE_POLL_INTERVAL"
 	done
 }
