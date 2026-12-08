@@ -107,6 +107,52 @@ case "$PARSED_STATE" in
 	*) fail "parsed state field was '$PARSED_STATE', expected exactly RUNNING or STOPPED" ;;
 esac
 
+# --- #41: status from pid files without starting a process. Moonraker runs
+# `status klipper moonraker nebulascreen` every 2 s; a service whose pid file
+# names a live process must be answered with shell builtins only. Fake pid
+# files in SUPERVISORCTL_RUNDIR; cat/pidof on PATH are loggers, so any start
+# of either shows up in the log. ---
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/supervisorctl-shim-tests.XXXXXX")
+[ -n "${WORK:-}" ] && [ -d "$WORK" ] || { echo "FATAL: mktemp failed" >&2; exit 1; }
+trap 'rm -rf "$WORK"' EXIT INT TERM
+mkdir -p "$WORK/run" "$WORK/bin"
+TOOL_LOG="$WORK/tools.log"
+for tool in cat pidof; do
+	cat > "$WORK/bin/$tool" <<EOF
+#!/bin/sh
+echo "$tool \$*" >> "$TOOL_LOG"
+exit 1
+EOF
+	chmod +x "$WORK/bin/$tool"
+done
+LIVE_PID=$$                     # this test shell: certainly alive
+DEAD_PID=2147483646             # above any pid_max: never alive
+printf '%s\n' "$LIVE_PID" > "$WORK/run/klippy.pid"      # klipper -> klippy.pid
+printf '%s' "$LIVE_PID" > "$WORK/run/moonraker.pid"     # no trailing newline
+printf '%s\n' "$DEAD_PID" > "$WORK/run/nebulaos-test-dead.pid"
+run_status() {
+	PATH="$WORK/bin:$PATH" SUPERVISORCTL_RUNDIR="$WORK/run" \
+		sh "$SHIM" status "$@" 2>/dev/null
+}
+
+: > "$TOOL_LOG"
+OUT=$(run_status klipper moonraker)
+EXPECTED=$(printf 'klipper RUNNING\nmoonraker RUNNING')
+[ "$OUT" = "$EXPECTED" ] && pass \
+	|| fail "live pid files: expected 'klipper RUNNING' and 'moonraker RUNNING', got '$OUT'"
+[ ! -s "$TOOL_LOG" ] && pass \
+	|| fail "status of services with live pid files started a process: $(cat "$TOOL_LOG")"
+
+# A dead pid, or no pid file at all: STOPPED, through the pidof fallback.
+: > "$TOOL_LOG"
+OUT=$(run_status nebulaos-test-dead nebulaos-test-nopidfile)
+EXPECTED=$(printf 'nebulaos-test-dead STOPPED\nnebulaos-test-nopidfile STOPPED')
+[ "$OUT" = "$EXPECTED" ] && pass \
+	|| fail "dead/missing pid files: expected both STOPPED, got '$OUT'"
+grep -qx 'pidof nebulaos-test-dead' "$TOOL_LOG" && grep -qx 'pidof nebulaos-test-nopidfile' "$TOOL_LOG" \
+	&& pass || fail "the pidof fallback was not consulted for a dead/missing pid file (log: $(cat "$TOOL_LOG"))"
+grep -q '^cat' "$TOOL_LOG" && fail "status read a pid file with cat" || pass
+
 echo ""
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

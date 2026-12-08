@@ -374,5 +374,84 @@ mg_load_record
 LINE=$(tail -1 "$MG_LOAD_LOG")
 case "$LINE" in *" klippy=0 "*"kcpu=0-1"*) pass "restarted klippy: fresh baseline" ;; *) fail "restarted klippy: $LINE" ;; esac
 grep -q "load" "$MG_LOG" && fail "load line went to memguard.log" || pass "load line stays out of memguard.log"
+
+# #41: tasks started per load line, from /proc/stat "processes"
+lr_stat 2200 1600 9800 1800 600 0   800 700 14000 0 0 0
+printf 'processes 1000\n' >> "$MG_PROC/stat"
+mg_load_record
+lr_stat 2200 1600 9800 1800 600 0   800 700 14000 0 0 0
+printf 'processes 1600\n' >> "$MG_PROC/stat"
+mg_load_record
+LINE=$(tail -1 "$MG_LOAD_LOG")
+case "$LINE" in *"cpu1="*" forks=600 "*) pass "load line has forks=600 after the cpu fields" ;; *) fail "load line forks: $LINE" ;; esac
+
+# --- #41: the 1 s tick starts no process --------------------------------------
+# A marker is removed only when it exists, and the state file is rewritten
+# only when the state changed or the file is gone. mv and rm are shell
+# functions here that log each call.
+TOOL_LOG="$WORK/tools.log"
+mv() { echo "mv $*" >> "$TOOL_LOG"; command mv "$@"; }
+rm() { echo "rm $*" >> "$TOOL_LOG"; command rm "$@"; }
+STATE=NORMAL PRINT=0 ACT=0 MAINT=0
+mg_publish
+: > "$TOOL_LOG"
+mg_publish
+mg_publish
+[ ! -s "$TOOL_LOG" ] && pass "steady state: publish runs no mv or rm" || fail "steady state: publish ran: $(cat "$TOOL_LOG")"
+STATE=P1; mg_publish
+grep -q '^mv ' "$TOOL_LOG" && pass "a state change rewrites the state file" || fail "a state change did not rewrite the state file"
+expect "state file after a change" "$(cat "$MG_RUN/memguard/state")" P1
+command rm -f "$MG_RUN/memguard/state"
+mg_publish
+expect "a removed state file is written again" "$(cat "$MG_RUN/memguard/state" 2>/dev/null)" P1
+PRINT=1; mg_publish
+: > "$TOOL_LOG"
+PRINT=0; mg_publish
+grep -q "^rm -f $MG_RUN/print-active\$" "$TOOL_LOG" && pass "an existing marker is removed" || fail "print-active removal: $(cat "$TOOL_LOG")"
+[ ! -e "$MG_RUN/print-active" ] && pass "print-active gone" || fail "print-active still present"
+unset -f mv rm
+
+# The wait between ticks: a FIFO on fd 8, unlinked at once; a wait returns
+# after its timeout (a hung wait fails the test, never hangs it).
+waits_end() { # pid -> 0 if it ended within 3 s (killed otherwise)
+	_n=0
+	while [ "$_n" -lt 30 ] && kill -0 "$1" 2>/dev/null; do _n=$((_n + 1)); sleep 0.1; done
+	kill -0 "$1" 2>/dev/null && { kill -9 "$1" 2>/dev/null; return 1; }
+	return 0
+}
+(
+	mg_wait_init || exit 1
+	[ "$MG_WAIT_FD" = 8 ] || exit 2
+	for _f in "$MG_RUN"/memguard/wait.*; do [ -e "$_f" ] && exit 3; done
+	mg_wait 0.1
+	mg_wait 0.1
+	exit 0
+) &
+wpid=$!
+if waits_end "$wpid"; then
+	wait "$wpid"; rc=$?
+	expect "FIFO wait (step: 1 init, 2 fd, 3 FIFO left behind)" "$rc" 0
+else
+	fail "two 0.1 s FIFO waits did not return within 3 s"
+fi
+(
+	MG_RUN="$WORK/no-such-dir/run"
+	mg_wait_init && exit 1
+	[ -z "$MG_WAIT_FD" ] || exit 2
+	mg_wait 0.1
+	exit 0
+) 2>/dev/null &
+wpid=$!
+if waits_end "$wpid"; then
+	wait "$wpid"; rc=$?
+	expect "no run dir: sleep fallback (step: 1 init succeeded, 2 fd set)" "$rc" 0
+else
+	fail "the sleep fallback wait did not return within 3 s"
+fi
+for v in 1 0.5 2 10; do mg_valid_tick "$v" && pass "tick '$v' accepted" || fail "tick '$v' rejected"; done
+for v in '' 0 0.0 abc 1s -1 . 1.2.3; do
+	mg_valid_tick "$v" && fail "tick '$v' accepted (the wait would return at once)" || pass "tick '$v' rejected"
+done
+
 echo "nebulaos-memguard-tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

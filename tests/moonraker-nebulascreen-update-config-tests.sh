@@ -57,7 +57,7 @@ t "path is the supervisor's app dir" \
 t "the shim maps service nebulascreen onto S58nebulascreen" \
 	'[ -f "$OV/etc/init.d/S58nebulascreen" ] && grep -q "S\[0-9\]\[0-9\]\${service}" "$OV/usr/bin/supervisorctl"'
 t "the shim's pidfile is S58's" \
-	'grep -q "pid_file=\"/var/run/\$service.pid\"" "$OV/usr/bin/supervisorctl" && grep -qx "PIDFILE=/var/run/nebulascreen.pid" "$S58"'
+	'grep -q "PID_DIR=\"\${SUPERVISORCTL_RUNDIR:-/var/run}\"" "$OV/usr/bin/supervisorctl" && grep -q "\*) pid_file=\"\$PID_DIR/\$1.pid\" ;;" "$OV/usr/bin/supervisorctl" && grep -qx "PIDFILE=/var/run/nebulascreen.pid" "$S58"'
 t "S56 allows nebulascreen in moonraker.asvc" \
 	'grep -q "allow_moonraker_service \"\$DATAPATH\" nebulascreen" "$OV/etc/init.d/S56moonraker"'
 t "S58 restart = stop (unbind) + start (approved-only bind)" \
