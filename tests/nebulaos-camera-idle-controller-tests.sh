@@ -412,6 +412,71 @@ else
 	fail "repeated viewer-present ticks while already active made $resume_calls redundant /resume calls"
 fi
 
+# ============================================================
+# #41: the loop without process starts (no awk, no subshell per tick, FIFO
+# wait instead of sleep)
+# ============================================================
+for pair in 8080:1F90 80:0050 65535:FFFF 0:0000 10:000A 4096:1000; do
+	nebulaos_camera_port_hex "${pair%%:*}" && [ "$_cam_port_hex" = "${pair#*:}" ] && pass \
+		|| fail "port ${pair%%:*} gave hex '$_cam_port_hex', want ${pair#*:}"
+done
+nebulaos_camera_port_hex abc && fail "a non-numeric port was converted" || pass
+TCP41="$WORK/proc-net-tcp-41"
+printf '  sl  local_address rem_address   st tx_queue rx_queue\n   0: 00000000:1F90 00000000:0000 0A 00000000:00000000\n   1: 0100007F:0050 0100007F:9000 01 00000000:00000000\n' > "$TCP41"
+nebulaos_camera_has_established_connection 8080 "$TCP41"; rc=$?
+[ "$rc" = 1 ] && pass || fail "a LISTEN socket on 8080 plus a connection on another port counted as a viewer (rc $rc)"
+printf '   2: 0100007F:1F90 0100007F:A000 01 00000000:00000000\n' >> "$TCP41"
+nebulaos_camera_has_established_connection 8080 "$TCP41"; rc=$?
+[ "$rc" = 0 ] && pass || fail "an ESTABLISHED connection on 8080 was not seen (rc $rc)"
+nebulaos_camera_has_established_connection 80x80 "$TCP41"; rc=$?
+[ "$rc" = 2 ] && pass || fail "a non-numeric port did not read as unknown (rc $rc)"
+
+# exits_within TENTHS PID: 0 if PID ended in time; otherwise killed, 1.
+exits_within() {
+	_n=0
+	while [ "$_n" -lt "$1" ] && kill -0 "$2" 2>/dev/null; do _n=$((_n + 1)); sleep 0.1; done
+	kill -0 "$2" 2>/dev/null && { kill -9 "$2" 2>/dev/null; return 1; }
+	return 0
+}
+for v in 5 0.5 1; do nebulaos_camera_idle_valid_interval "$v" && pass || fail "interval '$v' rejected"; done
+for v in '' 0 0.0 5s -1 . abc; do
+	nebulaos_camera_idle_valid_interval "$v" && fail "interval '$v' accepted (the wait would spin)" || pass
+done
+
+# The real loop on the FIFO path: no viewer -> pauses after the grace ticks
+# and writes "paused"; TERM in the middle of a 5 s wait ends it at once and
+# resumes the camera.
+RUN41="$WORK/run41"; SF41="$WORK/state-41"
+printf '  sl  local_address rem_address   st\n' > "$TCP41"
+reset_curl_log; rm -f "$SF41"
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUN41" NEBULAOS_CAMERA_IDLE_PROC_NET_TCP="$TCP41" \
+	NEBULAOS_CAMERA_IDLE_STATE_FILE="$SF41" NEBULAOS_CAMERA_IDLE_POLL_INTERVAL=0.1
+	nebulaos_camera_idle_run_loop
+) 2>/dev/null &
+lp=$!
+i=0
+while [ "$i" -lt 30 ] && [ "$(cat "$SF41" 2>/dev/null)" != paused ]; do i=$((i + 1)); sleep 0.1; done
+[ "$(cat "$SF41" 2>/dev/null)" = paused ] && grep -q '/pause' "$FAKE_CURL_LOG" && pass \
+	|| fail "the FIFO-path loop did not pause after the grace ticks (state '$(cat "$SF41" 2>/dev/null)')"
+for f in "$RUN41"/*; do [ -e "$f" ] && fail "the wait FIFO was left in the run dir: $f"; done
+kill -TERM "$lp" 2>/dev/null
+exits_within 20 "$lp" && pass || fail "the FIFO-path loop did not stop on TERM"
+wait "$lp" 2>/dev/null
+reset_curl_log
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUN41" NEBULAOS_CAMERA_IDLE_PROC_NET_TCP="$TCP41" \
+	NEBULAOS_CAMERA_IDLE_STATE_FILE="$SF41" NEBULAOS_CAMERA_IDLE_POLL_INTERVAL=5
+	nebulaos_camera_idle_run_loop
+) 2>/dev/null &
+lp=$!
+sleep 0.5
+kill -TERM "$lp" 2>/dev/null
+exits_within 20 "$lp" && pass || fail "TERM during a 5 s FIFO wait did not end the loop within 2 s"
+wait "$lp" 2>/dev/null
+grep -q '/resume' "$FAKE_CURL_LOG" && pass || fail "TERM did not resume the camera on the way out"
+reset_curl_log
+
 echo ""
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
