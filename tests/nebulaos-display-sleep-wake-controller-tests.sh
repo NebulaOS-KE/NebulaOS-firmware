@@ -435,6 +435,130 @@ else
 	fail "the sleep fallback wait did not return within 3 s"
 fi
 
+# #41 gap 2: the first FIFO wait checks that it really waited. A BusyBox
+# without fractional read -t (CONFIG_FEATURE_SH_READ_FRAC) refuses "0.2" at
+# once; the loop must then fall back to sleep for good instead of spinning.
+# In these subshells `sleep` is a function that only logs.
+NEBULAOS_SWC_UPTIME="$WORK/uptime-case"
+for c in '1234.56 9.00=123456' '0.07 0.00=7' '12.05 1.00=1205' '100.00 1.00=10000'; do
+	printf '%s\n' "${c%=*}" > "$NEBULAOS_SWC_UPTIME"
+	if ndq_swc_uptime_cs && [ "$_swc_cs" = "${c#*=}" ]; then
+		pass
+	else
+		fail "uptime '${c%=*}' read as '$_swc_cs', expected ${c#*=} centiseconds"
+	fi
+done
+for c in 'abc 1.00' '12.3 1.00' '1.2.3 0.00' ''; do
+	printf '%s\n' "$c" > "$NEBULAOS_SWC_UPTIME"
+	if ndq_swc_uptime_cs || [ -n "$_swc_cs" ]; then
+		fail "uptime '$c' was accepted ('$_swc_cs')"
+	else
+		pass
+	fi
+done
+rm -f "$NEBULAOS_SWC_UPTIME"
+if ndq_swc_uptime_cs || [ -n "$_swc_cs" ]; then
+	fail "a missing uptime file was accepted ('$_swc_cs')"
+else
+	pass
+fi
+unset NEBULAOS_SWC_UPTIME
+
+SLEEP_LOG="$WORK/sleep.log"
+printf '1234.56 99.00\n' > "$WORK/uptime-frozen"
+# A wait that comes back at once (here: the clock does not move) falls back
+# to sleep for good, with one log line.
+# The line goes to stderr and, once, to syslog (`logger` is a function here
+# that only records its arguments).
+LOGGER_LOG="$WORK/logger.log"
+(
+	sleep() { echo "sleep $*" >> "$SLEEP_LOG"; }
+	logger() { echo "logger $*" >> "$LOGGER_LOG"; }
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	NEBULAOS_SWC_UPTIME="$WORK/uptime-frozen"
+	: > "$SLEEP_LOG"
+	: > "$LOGGER_LOG"
+	ndq_swc_wait_init || exit 1
+	ndq_swc_wait 0.1 2> "$WORK/swc-wait.err"
+	[ -z "$SWC_WAIT_FD" ] || exit 2
+	[ "$(cat "$SLEEP_LOG")" = "sleep 0.1" ] || exit 3
+	ndq_swc_wait 0.2 2>> "$WORK/swc-wait.err"
+	[ "$(grep -c '^sleep' "$SLEEP_LOG")" = 2 ] || exit 4
+	[ "$(grep -c 'did not wait' "$WORK/swc-wait.err")" = 1 ] || exit 5
+	[ "$(grep -c '^logger -t nebulaos-display-sleep-wake .*did not wait' "$LOGGER_LOG")" = 1 ] || exit 6
+	[ "$(wc -l < "$LOGGER_LOG")" -eq 1 ] || exit 6
+	exit 0
+) &
+wpid=$!
+if exits_within 30 "$wpid"; then
+	wait "$wpid"
+	rc=$?
+	[ "$rc" -eq 0 ] && pass || fail "a wait that returned at once did not fall back to sleep (step $rc: 1 init, 2 FIFO kept, 3 no sleep, 4 second wait, 5 stderr line, 6 syslog line)"
+else
+	fail "the frozen-clock wait check did not finish within 3 s"
+fi
+
+# A refused read (an unparseable -t value; BusyBox answers status 2) falls
+# back as well.
+(
+	sleep() { echo "sleep $*" >> "$SLEEP_LOG"; }
+	logger() { :; }
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	: > "$SLEEP_LOG"
+	ndq_swc_wait_init || exit 1
+	ndq_swc_wait abc 2>/dev/null
+	[ -z "$SWC_WAIT_FD" ] || exit 2
+	[ "$(cat "$SLEEP_LOG")" = "sleep abc" ] || exit 3
+	exit 0
+) &
+wpid=$!
+if exits_within 30 "$wpid"; then
+	wait "$wpid"
+	rc=$?
+	[ "$rc" -eq 0 ] && pass || fail "a refused read -t did not fall back to sleep (step $rc: 1 init, 2 FIFO kept, 3 no sleep)"
+else
+	fail "the refused-read wait check did not finish within 3 s"
+fi
+
+# Opening the FIFO must not silence the shell's stderr: on `exec` a
+# 2>/dev/null would stay in force like the fd 9 redirection (test build 5
+# had that bug; harmless there, start-stop-daemon -b discards stderr anyway).
+(
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	ndq_swc_wait_init || exit 1
+	[ "$SWC_WAIT_FD" = 9 ] || exit 1
+	echo "stderr-probe" >&2
+	exit 0
+) 2> "$WORK/swc-stderr.out"
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(grep -c '^stderr-probe$' "$WORK/swc-stderr.out")" = 1 ]; then
+	pass
+else
+	fail "stderr was lost after the FIFO was opened (rc $rc)"
+fi
+
+# A real wait is checked once and stays on the FIFO: no sleep at all.
+(
+	sleep() { echo "sleep $*" >> "$SLEEP_LOG"; }
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	: > "$SLEEP_LOG"
+	ndq_swc_wait_init || exit 1
+	ndq_swc_wait 0.1
+	[ "$SWC_WAIT_OK" = 1 ] || exit 2
+	[ "$SWC_WAIT_FD" = 9 ] || exit 3
+	ndq_swc_wait 0.1
+	[ -s "$SLEEP_LOG" ] && exit 4
+	exit 0
+) &
+wpid=$!
+if exits_within 30 "$wpid"; then
+	wait "$wpid"
+	rc=$?
+	[ "$rc" -eq 0 ] && pass || fail "a real FIFO wait was not accepted (step $rc: 1 init, 2 not checked, 3 FIFO dropped, 4 sleep used)"
+else
+	fail "two checked 0.1 s FIFO waits did not return within 3 s"
+fi
+
 # TERM in the middle of a long FIFO wait ends the loop at once and runs the
 # safety-net wake (the wait polls, so the signal interrupts it).
 reset_fake_kernel

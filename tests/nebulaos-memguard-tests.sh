@@ -420,19 +420,94 @@ waits_end() { # pid -> 0 if it ended within 3 s (killed otherwise)
 	return 0
 }
 (
+	MG_UPTIME=/proc/uptime   # the fixture /proc has no uptime: use the real clock
+	sleep() { echo "sleep $*" >> "$WORK/mg-sleep.log"; }
+	: > "$WORK/mg-sleep.log"
 	mg_wait_init || exit 1
 	[ "$MG_WAIT_FD" = 8 ] || exit 2
 	for _f in "$MG_RUN"/memguard/wait.*; do [ -e "$_f" ] && exit 3; done
 	mg_wait 0.1
 	mg_wait 0.1
+	[ "$MG_WAIT_OK" = 1 ] || exit 4
+	[ "$MG_WAIT_FD" = 8 ] || exit 5
+	[ -s "$WORK/mg-sleep.log" ] && exit 6
 	exit 0
 ) &
 wpid=$!
 if waits_end "$wpid"; then
 	wait "$wpid"; rc=$?
-	expect "FIFO wait (step: 1 init, 2 fd, 3 FIFO left behind)" "$rc" 0
+	expect "FIFO wait (step: 1 init, 2 fd, 3 FIFO left behind, 4 not checked, 5 FIFO dropped, 6 sleep used)" "$rc" 0
 else
 	fail "two 0.1 s FIFO waits did not return within 3 s"
+fi
+
+# Opening the FIFO must not silence the shell's stderr: on `exec` a
+# 2>/dev/null would stay in force like the fd 8 redirection (test build 5
+# had that bug; harmless there, start-stop-daemon -b discards stderr anyway).
+(
+	mg_wait_init || exit 1
+	[ "$MG_WAIT_FD" = 8 ] || exit 1
+	echo "stderr-probe" >&2
+	exit 0
+) 2> "$WORK/mg-stderr.out"
+rc=$?
+expect "stderr still works after the FIFO is opened (rc)" "$rc" 0
+expect "stderr still works after the FIFO is opened (line)" "$(grep -c '^stderr-probe$' "$WORK/mg-stderr.out")" 1
+
+# #41 gap 2: the first FIFO wait checks that it really waited. A BusyBox
+# without fractional read -t refuses a fractional tick at once; memguard must
+# then wait with sleep for good instead of looping. `sleep` only logs here.
+MG_UPTIME="$WORK/uptime-case"
+for c in '1234.56 9.00=123456' '0.07 0.00=7' '12.05 1.00=1205'; do
+	printf '%s\n' "${c%=*}" > "$MG_UPTIME"
+	mg_uptime_cs && [ "$_mg_cs" = "${c#*=}" ] && pass "uptime '${c%=*}' = ${c#*=} cs" \
+		|| fail "uptime '${c%=*}' read as '$_mg_cs', expected ${c#*=}"
+done
+for c in 'abc 1.00' '12.3 1.00' ''; do
+	printf '%s\n' "$c" > "$MG_UPTIME"
+	if mg_uptime_cs || [ -n "$_mg_cs" ]; then fail "uptime '$c' was accepted ('$_mg_cs')"; else pass "uptime '$c' rejected"; fi
+done
+unset MG_UPTIME
+printf '1234.56 99.00\n' > "$WORK/uptime-frozen"
+(
+	MG_UPTIME="$WORK/uptime-frozen"
+	sleep() { echo "sleep $*" >> "$WORK/mg-sleep.log"; }
+	logger() { :; }   # mg_log writes syslog too: keep it off the host's
+	: > "$WORK/mg-sleep.log"
+	_before=$(grep -c 'did not wait' "$MG_LOG" 2>/dev/null)
+	mg_wait_init || exit 1
+	mg_wait 0.1
+	[ -z "$MG_WAIT_FD" ] || exit 2
+	[ "$(cat "$WORK/mg-sleep.log")" = "sleep 0.1" ] || exit 3
+	mg_wait 1
+	[ "$(grep -c '^sleep' "$WORK/mg-sleep.log")" = 2 ] || exit 4
+	[ "$(grep -c 'did not wait' "$MG_LOG")" = $((${_before:-0} + 1)) ] || exit 5
+	exit 0
+) &
+wpid=$!
+if waits_end "$wpid"; then
+	wait "$wpid"; rc=$?
+	expect "a wait that returns at once falls back to sleep (step: 1 init, 2 FIFO kept, 3 no sleep, 4 second wait, 5 log lines)" "$rc" 0
+else
+	fail "the frozen-clock wait check did not finish within 3 s"
+fi
+(
+	MG_UPTIME=/proc/uptime
+	sleep() { echo "sleep $*" >> "$WORK/mg-sleep.log"; }
+	logger() { :; }
+	: > "$WORK/mg-sleep.log"
+	mg_wait_init || exit 1
+	mg_wait abc
+	[ -z "$MG_WAIT_FD" ] || exit 2
+	[ "$(cat "$WORK/mg-sleep.log")" = "sleep abc" ] || exit 3
+	exit 0
+) 2>/dev/null &
+wpid=$!
+if waits_end "$wpid"; then
+	wait "$wpid"; rc=$?
+	expect "a refused read -t falls back to sleep (step: 1 init, 2 FIFO kept, 3 no sleep)" "$rc" 0
+else
+	fail "the refused-read wait check did not finish within 3 s"
 fi
 (
 	MG_RUN="$WORK/no-such-dir/run"

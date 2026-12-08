@@ -232,24 +232,72 @@ nebulaos_camera_idle_tick_vars() {
 # on fd 7 and unlinked at once; nothing writes to it and this shell holds it
 # open for writing, so `read -t` on it only ever times out. BusyBox read
 # polls, so a TERM runs the trap at once (with `sleep` it ran only after the
-# sleep). Without the FIFO the loop falls back to `sleep`.
+# sleep). Without the FIFO the loop falls back to `sleep`. The first FIFO
+# wait checks that it really waited (nebulaos_camera_idle_wait); if not, the
+# loop falls back to `sleep` as well.
 CAM_WAIT_FD=
+CAM_WAIT_OK=
 nebulaos_camera_idle_wait_init() {
+	CAM_WAIT_OK=
 	_cd="${NEBULAOS_CAMERA_IDLE_RUN_DIR:-/run/nebulaos}"
 	_cf="$_cd/camera-idle.$$.fifo"
 	mkdir -p "$_cd" 2>/dev/null
 	rm -f "$_cf" 2>/dev/null
 	mkfifo -m 600 "$_cf" 2>/dev/null || return 1
-	# `command`: a failed open must not end the shell (exec is special)
-	command exec 7<>"$_cf" 2>/dev/null && CAM_WAIT_FD=7
+	# `command`: a failed open must not end the shell (exec is special). The
+	# 2>/dev/null sits on a group: on the exec itself it would stay in force,
+	# like the fd 7 redirection, and silence this shell's stderr for good.
+	{ command exec 7<>"$_cf"; } 2>/dev/null && CAM_WAIT_FD=7
 	rm -f "$_cf" 2>/dev/null
 	[ -n "$CAM_WAIT_FD" ]
 }
 
+# Centiseconds since boot in _cam_cs (uptime has two decimals), empty when
+# it cannot be read. Shell builtins only.
+nebulaos_camera_idle_uptime_cs() {
+	_cam_cs=
+	_cam_u=
+	{ read -r _cam_u _cam_rest || :; } 2>/dev/null < "${NEBULAOS_CAMERA_IDLE_UPTIME:-/proc/uptime}"
+	case "$_cam_u" in
+		*[!0-9.]*|*.*.*) return 1 ;;
+		[0-9]*.[0-9][0-9]) ;;
+		*) return 1 ;;
+	esac
+	_cam_cs=${_cam_u%.*}${_cam_u#*.}
+	while :; do
+		case "$_cam_cs" in
+			0?*) _cam_cs=${_cam_cs#0} ;;
+			*) return 0 ;;
+		esac
+	done
+}
+
+# The first FIFO wait checks that `read -t` really waited. A BusyBox built
+# without CONFIG_FEATURE_SH_READ_FRAC refuses a fractional interval at once
+# (status 2), and a wait that returns at once would make the loop spin. If
+# the read was refused, came back in under 30 ms, or the time cannot be
+# read, the FIFO is closed and every wait from then on is a `sleep`.
 nebulaos_camera_idle_wait() {
 	if [ -n "$CAM_WAIT_FD" ]; then
+		if [ -n "$CAM_WAIT_OK" ]; then
+			read -r -t "$1" _cam_none <&7 2>/dev/null
+			return 0
+		fi
+		nebulaos_camera_idle_uptime_cs
+		_cam_t0=$_cam_cs
 		read -r -t "$1" _cam_none <&7 2>/dev/null
-		return 0
+		_cam_rc=$?
+		nebulaos_camera_idle_uptime_cs
+		if [ "$_cam_rc" != 2 ] && [ -n "$_cam_t0" ] && [ -n "$_cam_cs" ] \
+			&& [ $((_cam_cs - _cam_t0)) -ge 3 ]; then
+			CAM_WAIT_OK=1
+			return 0
+		fi
+		CAM_WAIT_FD=
+		{ command exec 7<&-; } 2>/dev/null
+		echo "nebulaos-camera-idle: read -t $1 did not wait (status $_cam_rc) - falling back to sleep" >&2
+		# stderr is /dev/null under start-stop-daemon -b: syslog too (once)
+		logger -t nebulaos-camera-idle "read -t $1 did not wait (status $_cam_rc) - falling back to sleep" 2>/dev/null
 	fi
 	sleep "$1"
 }

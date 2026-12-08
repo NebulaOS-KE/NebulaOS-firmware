@@ -229,25 +229,72 @@ ndq_swc_tick() {
 # simply times out. This BusyBox has CONFIG_FEATURE_SH_READ_FRAC=y
 # (fractional -t), and its read polls, so a TERM still interrupts the wait
 # and runs the trap at once. Without the FIFO (mkfifo/open failed) the
-# loop falls back to `sleep`.
+# loop falls back to `sleep`. The first FIFO wait checks that it really
+# waited (ndq_swc_wait); if not, the loop falls back to `sleep` as well.
 SWC_WAIT_FD=
+SWC_WAIT_OK=
 ndq_swc_wait_init() {
+	SWC_WAIT_OK=
 	_swc_dir="${NEBULAOS_SWC_RUN_DIR:-/run/nebulaos}"
 	_swc_fifo="$_swc_dir/display-sleep-wake.$$.fifo"
 	mkdir -p "$_swc_dir" 2>/dev/null
 	rm -f "$_swc_fifo" 2>/dev/null
 	mkfifo -m 600 "$_swc_fifo" 2>/dev/null || return 1
 	# `command` keeps a failed open from ending the shell (exec is a
-	# special builtin).
-	command exec 9<>"$_swc_fifo" 2>/dev/null && SWC_WAIT_FD=9
+	# special builtin). The 2>/dev/null sits on a group around it: on the
+	# exec itself it would stay in force, like the fd 9 redirection, and
+	# silence this shell's stderr for good.
+	{ command exec 9<>"$_swc_fifo"; } 2>/dev/null && SWC_WAIT_FD=9
 	rm -f "$_swc_fifo" 2>/dev/null
 	[ -n "$SWC_WAIT_FD" ]
 }
 
+# Centiseconds since boot in _swc_cs (/proc/uptime has two decimals), empty
+# when it cannot be read. Shell builtins only.
+ndq_swc_uptime_cs() {
+	_swc_cs=
+	_swc_u=
+	{ read -r _swc_u _swc_rest || :; } 2>/dev/null < "${NEBULAOS_SWC_UPTIME:-/proc/uptime}"
+	case "$_swc_u" in
+		*[!0-9.]*|*.*.*) return 1 ;;
+		[0-9]*.[0-9][0-9]) ;;
+		*) return 1 ;;
+	esac
+	_swc_cs=${_swc_u%.*}${_swc_u#*.}
+	while :; do
+		case "$_swc_cs" in
+			0?*) _swc_cs=${_swc_cs#0} ;;
+			*) return 0 ;;
+		esac
+	done
+}
+
+# The first FIFO wait checks that `read -t` really waited. A BusyBox built
+# without CONFIG_FEATURE_SH_READ_FRAC refuses "0.2" at once (status 2), and a
+# wait that returns at once would spin a CPU. If the read was refused, came
+# back in under 30 ms, or the time cannot be read, the FIFO is closed and
+# every wait from then on is a `sleep`, as before #41 (one log line).
 ndq_swc_wait() {
 	if [ -n "$SWC_WAIT_FD" ]; then
+		if [ -n "$SWC_WAIT_OK" ]; then
+			read -r -t "$1" _swc_none <&9 2>/dev/null
+			return 0
+		fi
+		ndq_swc_uptime_cs
+		_swc_t0=$_swc_cs
 		read -r -t "$1" _swc_none <&9 2>/dev/null
-		return 0
+		_swc_rc=$?
+		ndq_swc_uptime_cs
+		if [ "$_swc_rc" != 2 ] && [ -n "$_swc_t0" ] && [ -n "$_swc_cs" ] \
+			&& [ $((_swc_cs - _swc_t0)) -ge 3 ]; then
+			SWC_WAIT_OK=1
+			return 0
+		fi
+		SWC_WAIT_FD=
+		{ command exec 9<&-; } 2>/dev/null
+		ndq_swc_log "read -t $1 did not wait (status $_swc_rc) - falling back to sleep (one process per tick)"
+		# stderr is /dev/null under start-stop-daemon -b: syslog too (once)
+		logger -t nebulaos-display-sleep-wake "read -t $1 did not wait (status $_swc_rc) - falling back to sleep" 2>/dev/null
 	fi
 	sleep "$1"
 }

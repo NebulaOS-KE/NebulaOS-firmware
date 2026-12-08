@@ -709,22 +709,68 @@ mg_tick() {
 # fd 8 and unlinked at once: nothing writes to it and this shell holds it
 # open for writing, so `read -t` on it only ever times out. BusyBox read
 # polls (a TERM still ends the daemon at once) and takes a fractional -t
-# (CONFIG_FEATURE_SH_READ_FRAC). Without the FIFO the loop uses `sleep`.
+# (CONFIG_FEATURE_SH_READ_FRAC). Without the FIFO the loop uses `sleep`. The
+# first FIFO wait checks that it really waited (mg_wait); if not, the loop
+# uses `sleep` as well.
 MG_WAIT_FD=
+MG_WAIT_OK=
 mg_wait_init() {
+	MG_WAIT_OK=
 	_wf="$MG_RUN/memguard/wait.$$.fifo"
 	rm -f "$_wf" 2>/dev/null
 	mkfifo -m 600 "$_wf" 2>/dev/null || return 1
-	# `command`: a failed open must not end the shell (exec is special)
-	command exec 8<>"$_wf" 2>/dev/null && MG_WAIT_FD=8
+	# `command`: a failed open must not end the shell (exec is special). The
+	# 2>/dev/null sits on a group: on the exec itself it would stay in force,
+	# like the fd 8 redirection, and silence this shell's stderr for good.
+	{ command exec 8<>"$_wf"; } 2>/dev/null && MG_WAIT_FD=8
 	rm -f "$_wf" 2>/dev/null
 	[ -n "$MG_WAIT_FD" ]
 }
 
+# Centiseconds since boot in _mg_cs (uptime has two decimals), empty when it
+# cannot be read. Shell builtins only.
+mg_uptime_cs() {
+	_mg_cs=
+	_mg_u=
+	{ read -r _mg_u _mg_rest || :; } 2>/dev/null < "${MG_UPTIME:-$MG_PROC/uptime}"
+	case "$_mg_u" in
+		*[!0-9.]*|*.*.*) return 1 ;;
+		[0-9]*.[0-9][0-9]) ;;
+		*) return 1 ;;
+	esac
+	_mg_cs=${_mg_u%.*}${_mg_u#*.}
+	while :; do
+		case "$_mg_cs" in
+			0?*) _mg_cs=${_mg_cs#0} ;;
+			*) return 0 ;;
+		esac
+	done
+}
+
+# The first FIFO wait checks that `read -t` really waited. A BusyBox built
+# without CONFIG_FEATURE_SH_READ_FRAC refuses a fractional tick at once
+# (status 2), and a wait that returns at once would make a busy loop. If the
+# read was refused, came back in under 30 ms, or the time cannot be read,
+# the FIFO is closed and every wait from then on is a `sleep` (one log line).
 mg_wait() { # seconds
 	if [ -n "$MG_WAIT_FD" ]; then
+		if [ -n "$MG_WAIT_OK" ]; then
+			read -r -t "$1" _mg_none <&8 2>/dev/null
+			return 0
+		fi
+		mg_uptime_cs
+		_mg_t0=$_mg_cs
 		read -r -t "$1" _mg_none <&8 2>/dev/null
-		return 0
+		_mg_rc=$?
+		mg_uptime_cs
+		if [ "$_mg_rc" != 2 ] && [ -n "$_mg_t0" ] && [ -n "$_mg_cs" ] \
+			&& [ $((_mg_cs - _mg_t0)) -ge 3 ]; then
+			MG_WAIT_OK=1
+			return 0
+		fi
+		MG_WAIT_FD=
+		{ command exec 8<&-; } 2>/dev/null
+		mg_log "read -t $1 did not wait (status $_mg_rc) - the tick waits with sleep"
 	fi
 	sleep "$1"
 }

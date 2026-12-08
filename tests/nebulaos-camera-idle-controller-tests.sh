@@ -443,6 +443,103 @@ for v in '' 0 0.0 5s -1 . abc; do
 	nebulaos_camera_idle_valid_interval "$v" && fail "interval '$v' accepted (the wait would spin)" || pass
 done
 
+# #41 gap 2: the first FIFO wait checks that it really waited. A BusyBox
+# without fractional read -t refuses a fractional interval at once; the loop
+# must then fall back to sleep for good instead of spinning. `sleep` only
+# logs in these subshells.
+NEBULAOS_CAMERA_IDLE_UPTIME="$WORK/uptime-case"
+for c in '1234.56 9.00=123456' '0.07 0.00=7' '12.05 1.00=1205'; do
+	printf '%s\n' "${c%=*}" > "$NEBULAOS_CAMERA_IDLE_UPTIME"
+	nebulaos_camera_idle_uptime_cs && [ "$_cam_cs" = "${c#*=}" ] && pass \
+		|| fail "uptime '${c%=*}' read as '$_cam_cs', expected ${c#*=}"
+done
+for c in 'abc 1.00' '12.3 1.00' ''; do
+	printf '%s\n' "$c" > "$NEBULAOS_CAMERA_IDLE_UPTIME"
+	if nebulaos_camera_idle_uptime_cs || [ -n "$_cam_cs" ]; then fail "uptime '$c' was accepted ('$_cam_cs')"; else pass; fi
+done
+unset NEBULAOS_CAMERA_IDLE_UPTIME
+RUNG2="$WORK/run-gap2"; CSL="$WORK/cam-sleep.log"
+printf '1234.56 99.00\n' > "$WORK/uptime-frozen"
+# The fallback line goes to stderr and, once, to syslog (`logger` only
+# records its arguments here).
+CLL="$WORK/cam-logger.log"
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUNG2" NEBULAOS_CAMERA_IDLE_UPTIME="$WORK/uptime-frozen"
+	sleep() { echo "sleep $*" >> "$CSL"; }
+	logger() { echo "logger $*" >> "$CLL"; }
+	: > "$CSL"; : > "$CLL"
+	nebulaos_camera_idle_wait_init || exit 1
+	nebulaos_camera_idle_wait 0.1 2> "$WORK/cam-wait.err"
+	[ -z "$CAM_WAIT_FD" ] || exit 2
+	[ "$(cat "$CSL")" = "sleep 0.1" ] || exit 3
+	nebulaos_camera_idle_wait 5 2>> "$WORK/cam-wait.err"
+	[ "$(grep -c '^sleep' "$CSL")" = 2 ] || exit 4
+	[ "$(grep -c 'did not wait' "$WORK/cam-wait.err")" = 1 ] || exit 5
+	[ "$(grep -c '^logger -t nebulaos-camera-idle .*did not wait' "$CLL")" = 1 ] || exit 6
+	[ "$(wc -l < "$CLL")" -eq 1 ] || exit 6
+	exit 0
+) &
+wp=$!
+if exits_within 30 "$wp"; then
+	wait "$wp"; rc=$?
+	[ "$rc" = 0 ] && pass || fail "a wait that returned at once did not fall back to sleep (step $rc: 1 init, 2 FIFO kept, 3 no sleep, 4 second wait, 5 stderr line, 6 syslog line)"
+else
+	fail "the frozen-clock wait check did not finish within 3 s"
+fi
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUNG2"
+	sleep() { echo "sleep $*" >> "$CSL"; }
+	logger() { :; }
+	: > "$CSL"
+	nebulaos_camera_idle_wait_init || exit 1
+	nebulaos_camera_idle_wait abc 2>/dev/null
+	[ -z "$CAM_WAIT_FD" ] || exit 2
+	[ "$(cat "$CSL")" = "sleep abc" ] || exit 3
+	exit 0
+) &
+wp=$!
+if exits_within 30 "$wp"; then
+	wait "$wp"; rc=$?
+	[ "$rc" = 0 ] && pass || fail "a refused read -t did not fall back to sleep (step $rc: 1 init, 2 FIFO kept, 3 no sleep)"
+else
+	fail "the refused-read wait check did not finish within 3 s"
+fi
+# Opening the FIFO must not silence the shell's stderr: on `exec` a
+# 2>/dev/null would stay in force like the fd 7 redirection (test build 5
+# had that bug; harmless there, start-stop-daemon -b discards stderr anyway).
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUNG2"
+	nebulaos_camera_idle_wait_init || exit 1
+	[ "$CAM_WAIT_FD" = 7 ] || exit 1
+	echo "stderr-probe" >&2
+	exit 0
+) 2> "$WORK/cam-stderr.out"
+rc=$?
+if [ "$rc" = 0 ] && [ "$(grep -c '^stderr-probe$' "$WORK/cam-stderr.out")" = 1 ]; then
+	pass
+else
+	fail "stderr was lost after the FIFO was opened (rc $rc)"
+fi
+(
+	NEBULAOS_CAMERA_IDLE_RUN_DIR="$RUNG2"
+	sleep() { echo "sleep $*" >> "$CSL"; }
+	: > "$CSL"
+	nebulaos_camera_idle_wait_init || exit 1
+	nebulaos_camera_idle_wait 0.1
+	[ "$CAM_WAIT_OK" = 1 ] || exit 2
+	[ "$CAM_WAIT_FD" = 7 ] || exit 3
+	nebulaos_camera_idle_wait 0.1
+	[ -s "$CSL" ] && exit 4
+	exit 0
+) &
+wp=$!
+if exits_within 30 "$wp"; then
+	wait "$wp"; rc=$?
+	[ "$rc" = 0 ] && pass || fail "a real FIFO wait was not accepted (step $rc: 1 init, 2 not checked, 3 FIFO dropped, 4 sleep used)"
+else
+	fail "two checked 0.1 s FIFO waits did not return within 3 s"
+fi
+
 # The real loop on the FIFO path: no viewer -> pauses after the grace ticks
 # and writes "paused"; TERM in the middle of a 5 s wait ends it at once and
 # resumes the camera.
