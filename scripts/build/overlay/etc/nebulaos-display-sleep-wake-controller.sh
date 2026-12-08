@@ -90,21 +90,42 @@ ndq_swc_touch_wake_allowed() {
 # sourced (tests).
 : "${NDQ_BACKLIGHT_SYSFS:=/sys/class/backlight/nebulaos_backlight}"
 
+#
+# #41 (2026-12-08): every read here uses the shell's own `read`, never
+# $(cat ...): the watcher ticks 5 times a second for as long as the printer
+# runs, and each $(cat) is a fork + exec. The #41 freeze recordings show
+# 20-90 new processes per second on NebulaOS (stock: next to none) and a
+# short-lived process on CPU0 at the freeze far more often than its share of
+# CPU time - so the polling loops must not start processes.
 ndq_swc_backlight_is_asleep() {
 	[ -r "$NDQ_BACKLIGHT_SYSFS/actual_brightness" ] || return 1
-	[ "$(cat "$NDQ_BACKLIGHT_SYSFS/actual_brightness" 2>/dev/null)" = 0 ]
+	_swc_v=
+	{ read -r _swc_v || :; } 2>/dev/null < "$NDQ_BACKLIGHT_SYSFS/actual_brightness"
+	[ "$_swc_v" = 0 ]
 }
 
-# Prints the touch driver's touch_down_count, or nothing (return 1) if the
-# sysfs attribute is missing or unreadable. An empty NDQ_TOUCH_SYSFS (no
-# touch directory when the library was sourced) is re-resolved on each call, so a
-# long-running watcher picks the directory up once it exists.
-ndq_swc_touch_down_count() {
+# Sets _swc_count to the touch driver's touch_down_count (empty if unknown);
+# returns 1 if the sysfs attribute is missing or unreadable. An empty
+# NDQ_TOUCH_SYSFS (no touch directory when the library was sourced) is
+# re-resolved on each call, so a long-running watcher picks the directory up
+# once it exists. No process is started once the directory is known.
+ndq_swc_read_touch_count() {
+	_swc_count=
 	if [ -z "$NDQ_TOUCH_SYSFS" ] && command -v ndq_find_touch_sysfs >/dev/null 2>&1; then
 		NDQ_TOUCH_SYSFS=$(ndq_find_touch_sysfs)
 	fi
 	[ -n "$NDQ_TOUCH_SYSFS" ] && [ -r "$NDQ_TOUCH_SYSFS/touch_down_count" ] || return 1
-	cat "$NDQ_TOUCH_SYSFS/touch_down_count" 2>/dev/null
+	{ read -r _swc_count || :; } 2>/dev/null < "$NDQ_TOUCH_SYSFS/touch_down_count"
+	return 0
+}
+
+# Prints the touch driver's touch_down_count, or nothing (return 1) if the
+# sysfs attribute is missing or unreadable (for tests and tools; the loop
+# uses ndq_swc_read_touch_count directly).
+ndq_swc_touch_down_count() {
+	ndq_swc_read_touch_count || return 1
+	[ -n "$_swc_count" ] && printf '%s\n' "$_swc_count"
+	return 0
 }
 
 # Wakes the backlight: bl_power=0 (the kernel restores the kept brightness
@@ -116,7 +137,9 @@ ndq_swc_wake() {
 		return 1
 	fi
 	if printf '0' > "$NDQ_BACKLIGHT_SYSFS/bl_power" 2>/dev/null; then
-		[ "$(cat "$NDQ_BACKLIGHT_SYSFS/brightness" 2>/dev/null)" = 0 ] && \
+		_swc_b=
+		{ read -r _swc_b || :; } 2>/dev/null < "$NDQ_BACKLIGHT_SYSFS/brightness"
+		[ "$_swc_b" = 0 ] && \
 			printf '4' > "$NDQ_BACKLIGHT_SYSFS/brightness" 2>/dev/null
 		ndq_swc_log "wake: cleared bl_power on $NDQ_BACKLIGHT_SYSFS"
 		return 0
@@ -145,7 +168,11 @@ ndq_swc_wake() {
 # Prints "NEW_ASLEEP NEW_LAST_TOUCH_COUNT" (space-separated, same
 # two-field convention as nebulaos_camera_idle_tick's own result) for the
 # caller to carry into the next tick.
-ndq_swc_tick() {
+#
+# ndq_swc_tick_vars is the same tick without a subshell: it leaves the
+# result in SWC_ASLEEP / SWC_LAST (the loop uses it; #41: no process per
+# tick). ndq_swc_tick prints it.
+ndq_swc_tick_vars() {
 	prev_asleep="$1"
 	last_count="$2"
 
@@ -157,11 +184,12 @@ ndq_swc_tick() {
 		# reset the baseline here so a stale pre-sleep touch count can
 		# never survive into the next asleep period and cause an instant
 		# false wake.
-		printf 'no -'
+		SWC_ASLEEP=no SWC_LAST=-
 		return 0
 	fi
 
-	current_count=$(ndq_swc_touch_down_count)
+	ndq_swc_read_touch_count
+	current_count=$_swc_count
 	[ -n "$current_count" ] || current_count="-"
 
 	if [ "$prev_asleep" != "yes" ]; then
@@ -170,7 +198,7 @@ ndq_swc_tick() {
 		# baseline WITHOUT waking. A touch that happened before or during
 		# the transition into sleep must never be mistaken for a NEW
 		# touch that should wake it back up.
-		printf 'yes %s' "$current_count"
+		SWC_ASLEEP=yes SWC_LAST=$current_count
 		return 0
 	fi
 
@@ -182,7 +210,57 @@ ndq_swc_tick() {
 		&& [ "$current_count" -gt "$last_count" ]; then
 		ndq_swc_wake
 	fi
-	printf 'yes %s' "$current_count"
+	SWC_ASLEEP=yes SWC_LAST=$current_count
+}
+
+ndq_swc_tick() {
+	ndq_swc_tick_vars "$1" "$2"
+	printf '%s %s' "$SWC_ASLEEP" "$SWC_LAST"
+}
+
+# ============================================================
+# Waiting without a process (#41)
+# ============================================================
+#
+# `sleep` is a separate process: at 5 ticks per second that alone was 5
+# processes per second. ndq_swc_wait_init opens a FIFO read-write on fd 9
+# and unlinks it; nothing ever writes to it and, held open for writing by
+# this shell itself, it never reaches end-of-file - so `read -t` on it
+# simply times out. This BusyBox has CONFIG_FEATURE_SH_READ_FRAC=y
+# (fractional -t), and its read polls, so a TERM still interrupts the wait
+# and runs the trap at once. Without the FIFO (mkfifo/open failed) the
+# loop falls back to `sleep`.
+SWC_WAIT_FD=
+ndq_swc_wait_init() {
+	_swc_dir="${NEBULAOS_SWC_RUN_DIR:-/run/nebulaos}"
+	_swc_fifo="$_swc_dir/display-sleep-wake.$$.fifo"
+	mkdir -p "$_swc_dir" 2>/dev/null
+	rm -f "$_swc_fifo" 2>/dev/null
+	mkfifo -m 600 "$_swc_fifo" 2>/dev/null || return 1
+	# `command` keeps a failed open from ending the shell (exec is a
+	# special builtin).
+	command exec 9<>"$_swc_fifo" 2>/dev/null && SWC_WAIT_FD=9
+	rm -f "$_swc_fifo" 2>/dev/null
+	[ -n "$SWC_WAIT_FD" ]
+}
+
+ndq_swc_wait() {
+	if [ -n "$SWC_WAIT_FD" ]; then
+		read -r -t "$1" _swc_none <&9 2>/dev/null
+		return 0
+	fi
+	sleep "$1"
+}
+
+# A poll interval `read -t` and `sleep` both accept and that is not zero: a
+# plain decimal number of seconds. Anything else would make the wait return
+# at once and the loop spin a CPU, so the loop falls back to 0.2.
+ndq_swc_valid_interval() {
+	case "$1" in
+		''|.|*[!0-9.]*|*.*.*) return 1 ;;
+		*[1-9]*) return 0 ;;
+	esac
+	return 1
 }
 
 # ============================================================
@@ -220,10 +298,16 @@ ndq_swc_run_loop() {
 		exit 0
 	' TERM INT
 
+	if ! ndq_swc_valid_interval "$NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL"; then
+		ndq_swc_log "poll interval '$NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL' is not a positive number of seconds - using 0.2"
+		NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL=0.2
+	fi
+	ndq_swc_wait_init || ndq_swc_log "no wait FIFO - falling back to sleep (one process per tick)"
+
 	while true; do
-		result=$(ndq_swc_tick "$asleep" "$last_count")
-		asleep=${result%% *}
-		last_count=${result##* }
-		sleep "$NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL"
+		ndq_swc_tick_vars "$asleep" "$last_count"
+		asleep=$SWC_ASLEEP
+		last_count=$SWC_LAST
+		ndq_swc_wait "$NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL"
 	done
 }

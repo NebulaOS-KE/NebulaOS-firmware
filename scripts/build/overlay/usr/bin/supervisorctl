@@ -40,24 +40,42 @@ get_services() {
   fi
 }
 
+# #41 (2026-12-08): Moonraker runs `supervisorctl status klipper moonraker
+# nebulascreen` every 2 s for as long as it runs. The status path starts no
+# process for a service whose pid file names a live process: the pid file
+# name is set by set_pid_file (no $(...) subshell) and read with the shell's
+# own `read` (no cat). Each process start is a fork + exec + exit, and the
+# #41 freeze recordings tie the freezes to process starts. Same answers as
+# before; pidof stays the fallback for a service without a live pid file.
+PID_DIR="${SUPERVISORCTL_RUNDIR:-/var/run}"  # NebulaOS: test seam
+
+set_pid_file() {
+  case "$1" in
+    klipper) pid_file="$PID_DIR/klippy.pid" ;;
+    *) pid_file="$PID_DIR/$1.pid" ;;
+  esac
+}
+
 get_pid_file() {
-  service="$1"
-  [ $service == "klipper" ] && service="klippy"
-  pid_file="/var/run/$service.pid"
-  echo $pid_file
+  set_pid_file "$1"
+  echo "$pid_file"
 }
 
 is_running() {
   service="$1"
-  pid_file="$(get_pid_file "$service")"
+  set_pid_file "$service"
 
   # Check for PID file
-  if [ -f "$pid_file" ] && [ -d "/proc/$(cat $pid_file)" ]; then
+  if [ -f "$pid_file" ]; then
+    pid=
+    { read -r pid || :; } < "$pid_file" 2>/dev/null
+    if [ -d "/proc/$pid" ]; then
       return 0  # Running
+    fi
   fi
 
   # Fallback to using pidof in case the service doesn't use pid files
-  if pidof "$service" &>/dev/null; then
+  if pidof "$service" >/dev/null 2>&1; then
       return 0  # Running
   fi
   return 1  # Not running

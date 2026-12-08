@@ -13,6 +13,12 @@
 #
 # BusyBox ash. /proc and /sys files are read with the `read` builtin, so the
 # 1 s tick forks nothing; only the 5 s Moonraker queries fork (wget).
+# #41 (2026-12-08): that now also holds for the rest of the tick - the wait
+# between ticks is a `read -t` on a private FIFO (no `sleep`), a marker is
+# removed (rm) only when it exists, and the state file is rewritten (mv) only
+# when the state changes. The #41 freeze recordings tie the freezes to
+# process starts, and a 1 s loop that forks runs for as long as the printer
+# does.
 #
 # Signals (1 s tick unless noted):
 #   MA      MemAvailable, kB                         /proc/meminfo
@@ -212,16 +218,24 @@ mg_poll_maint_state() {
 mg_marker() { # name 0|1
 	if [ "$2" = 1 ]; then
 		[ -e "$MG_RUN/$1" ] || : > "$MG_RUN/$1"
-	else
+	elif [ -e "$MG_RUN/$1" ]; then
 		rm -f "$MG_RUN/$1"
 	fi
 }
 
+# The state file is rewritten only when STATE changed since the last write,
+# or the file is gone (#41: no mv every second).
+MG_PUBLISHED_STATE=
 mg_publish() {
 	mg_marker print-active "$PRINT"
 	mg_marker klipper-active "$ACT"
 	mg_marker maintenance-active "$MAINT"
-	echo "$STATE" > "$MG_RUN/memguard/state.tmp" && mv -f "$MG_RUN/memguard/state.tmp" "$MG_RUN/memguard/state"
+	if [ "$STATE" != "$MG_PUBLISHED_STATE" ] || [ ! -e "$MG_RUN/memguard/state" ]; then
+		echo "$STATE" > "$MG_RUN/memguard/state.tmp" \
+			&& mv -f "$MG_RUN/memguard/state.tmp" "$MG_RUN/memguard/state" \
+			&& MG_PUBLISHED_STATE=$STATE
+	fi
+	return 0
 }
 
 mg_pid_of() { # pidfile basename -> pid (empty if absent or dead)
@@ -326,6 +340,8 @@ mg_snapshot() {
 #   wlan0=txK/rxK              kB sent/received
 #   cam= web=                  open connections to ustreamer :8080 / nginx :80
 #   kcpu=                      CPUs klippy may run on
+#   forks=                     processes and threads started (/proc/stat
+#                              "processes"; #41)
 # The first call after start only takes the baseline. Everything is read
 # with the `read` builtin (no forks); the /proc walk is the same one
 # mg_enforce_adj does every 5 s.
@@ -356,8 +372,13 @@ mg_lr_pct() { # part total -> _pc (integer %)
 mg_load_record() {
 	_l="load"
 	_wall=0
+	_fk=
 	while read -r _c _us _ni _sy _id _io _ir _si _rest; do
-		case "$_c" in cpu[0-9]*) ;; *) continue ;; esac
+		case "$_c" in
+		cpu[0-9]*) ;;
+		processes) mg_lr_delta forks "$_us"; _fk=$_d; continue ;;
+		*) continue ;;
+		esac
 		mg_lr_delta "${_c}_us" $((_us + _ni)); _dus=$_d
 		mg_lr_delta "${_c}_sy" "$_sy"; _dsy=$_d
 		mg_lr_delta "${_c}_ir" "$_ir"; _dir=$_d
@@ -372,6 +393,7 @@ mg_load_record() {
 		done
 		_l="$_l $_c=${_f#,}"
 	done < "$MG_PROC/stat"
+	[ -n "$_fk" ] && _l="$_l forks=$_fk"
 
 	# named processes
 	for _e in klippy moonraker nebulascreen ustreamer klipper_mcu; do
@@ -683,13 +705,52 @@ mg_tick() {
 	fi
 }
 
+# #41: the wait between ticks without a process. A FIFO opened read-write on
+# fd 8 and unlinked at once: nothing writes to it and this shell holds it
+# open for writing, so `read -t` on it only ever times out. BusyBox read
+# polls (a TERM still ends the daemon at once) and takes a fractional -t
+# (CONFIG_FEATURE_SH_READ_FRAC). Without the FIFO the loop uses `sleep`.
+MG_WAIT_FD=
+mg_wait_init() {
+	_wf="$MG_RUN/memguard/wait.$$.fifo"
+	rm -f "$_wf" 2>/dev/null
+	mkfifo -m 600 "$_wf" 2>/dev/null || return 1
+	# `command`: a failed open must not end the shell (exec is special)
+	command exec 8<>"$_wf" 2>/dev/null && MG_WAIT_FD=8
+	rm -f "$_wf" 2>/dev/null
+	[ -n "$MG_WAIT_FD" ]
+}
+
+mg_wait() { # seconds
+	if [ -n "$MG_WAIT_FD" ]; then
+		read -r -t "$1" _mg_none <&8 2>/dev/null
+		return 0
+	fi
+	sleep "$1"
+}
+
+# A tick `read -t` and `sleep` both accept, not zero: a plain decimal number
+# of seconds. Anything else would make the wait return at once (a busy loop).
+mg_valid_tick() {
+	case "$1" in
+		''|.|*[!0-9.]*|*.*.*) return 1 ;;
+		*[1-9]*) return 0 ;;
+	esac
+	return 1
+}
+
 mg_loop() {
 	mkdir -p "$MG_RUN/memguard" "$MG_RUN/shed"
 	mg_reset_markers
 	mg_log "started (pid $$) actions=$MG_ACTIONS diskswap=$MG_DISKSWAP_POLICY"
+	if ! mg_valid_tick "$MG_TICK"; then
+		mg_log "MG_TICK '$MG_TICK' is not a positive number of seconds - using 1"
+		MG_TICK=1
+	fi
+	mg_wait_init || mg_log "no wait FIFO - the tick waits with sleep"
 	while :; do
 		mg_tick
-		sleep "$MG_TICK"
+		mg_wait "$MG_TICK"
 	done
 }
 

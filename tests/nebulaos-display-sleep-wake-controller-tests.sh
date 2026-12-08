@@ -363,6 +363,128 @@ else
 fi
 
 echo "============================================================"
+echo "#41 - waiting without starting a process (FIFO read -t)"
+echo "============================================================"
+
+# exits_within TENTHS PID: 0 if PID ended within TENTHS x 0.1 s; a PID still
+# running then is killed and 1 is returned (a hung wait must fail the test,
+# never hang it).
+exits_within() {
+	_n=0
+	while [ "$_n" -lt "$1" ] && kill -0 "$2" 2>/dev/null; do
+		_n=$((_n + 1))
+		sleep 0.1
+	done
+	if kill -0 "$2" 2>/dev/null; then
+		kill -9 "$2" 2>/dev/null
+		return 1
+	fi
+	return 0
+}
+
+for v in 0.2 1 0.05 10 2.5; do
+	ndq_swc_valid_interval "$v" && pass || fail "poll interval '$v' was rejected"
+done
+for v in '' abc 1s 0 0.0 -1 . 1.2.3 ' 0.2'; do
+	if ndq_swc_valid_interval "$v"; then
+		fail "poll interval '$v' was accepted (read -t would return at once and spin)"
+	else
+		pass
+	fi
+done
+
+# The FIFO is opened on fd 9 and unlinked at once; a wait returns after its
+# timeout.
+RUNDIR="$WORK/run"
+(
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	ndq_swc_wait_init || exit 1
+	[ "$SWC_WAIT_FD" = 9 ] || exit 2
+	for f in "$RUNDIR"/*; do
+		[ -e "$f" ] && exit 3
+	done
+	ndq_swc_wait 0.1
+	ndq_swc_wait 0.1
+	exit 0
+) &
+wpid=$!
+if exits_within 30 "$wpid"; then
+	wait "$wpid"
+	rc=$?
+	[ "$rc" -eq 0 ] && pass || fail "FIFO wait setup failed (step $rc: 1 init, 2 fd, 3 FIFO left behind)"
+else
+	fail "two 0.1 s FIFO waits did not return within 3 s"
+fi
+
+# No usable run directory: init fails without ending the shell, and the wait
+# falls back to sleep.
+: > "$WORK/not-a-dir"
+(
+	NEBULAOS_SWC_RUN_DIR="$WORK/not-a-dir/run"
+	ndq_swc_wait_init && exit 1
+	[ -z "$SWC_WAIT_FD" ] || exit 2
+	ndq_swc_wait 0.1
+	exit 0
+) &
+wpid=$!
+if exits_within 30 "$wpid"; then
+	wait "$wpid"
+	rc=$?
+	[ "$rc" -eq 0 ] && pass || fail "FIFO fallback failed (step $rc: 1 init succeeded, 2 fd set)"
+else
+	fail "the sleep fallback wait did not return within 3 s"
+fi
+
+# TERM in the middle of a long FIFO wait ends the loop at once and runs the
+# safety-net wake (the wait polls, so the signal interrupts it).
+reset_fake_kernel
+set_asleep
+set_touch_count 1
+printf 'touch_wake_mode=polling\n' > "$CONF"
+(
+	NDQ_CONFIG_FILE="$CONF"
+	NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL=5
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	export NDQ_CONFIG_FILE NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL NEBULAOS_SWC_RUN_DIR
+	ndq_swc_run_loop
+) &
+loop_pid=$!
+sleep 0.5
+kill -TERM "$loop_pid" 2>/dev/null
+if exits_within 20 "$loop_pid"; then
+	pass
+else
+	fail "TERM during a 5 s FIFO wait did not end the loop within 2 s"
+fi
+wait "$loop_pid" 2>/dev/null
+woke && pass || fail "TERM during a FIFO wait did not issue the safety-net wake (bl_power: '$(cat "$BL/bl_power" 2>/dev/null)')"
+
+# A touch while asleep still wakes the display on the FIFO path.
+reset_fake_kernel
+set_asleep
+set_touch_count 3
+(
+	NDQ_CONFIG_FILE="$CONF"
+	NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL=0.1
+	NEBULAOS_SWC_RUN_DIR="$RUNDIR"
+	export NDQ_CONFIG_FILE NEBULAOS_DISPLAY_SLEEP_WAKE_POLL_INTERVAL NEBULAOS_SWC_RUN_DIR
+	ndq_swc_run_loop
+) &
+loop_pid=$!
+sleep 0.5
+no_write && pass || fail "the FIFO-path loop woke the display before any touch"
+set_touch_count 4
+i=0
+while [ "$i" -lt 20 ] && ! woke; do
+	i=$((i + 1))
+	sleep 0.1
+done
+woke && pass || fail "a touch while asleep did not wake the display on the FIFO path within 2 s"
+kill -TERM "$loop_pid" 2>/dev/null
+exits_within 20 "$loop_pid" || fail "the FIFO-path loop did not stop on TERM"
+wait "$loop_pid" 2>/dev/null
+
+echo "============================================================"
 echo "S98 init.d script - structural checks"
 echo "============================================================"
 
