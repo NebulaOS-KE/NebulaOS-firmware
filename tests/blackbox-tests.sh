@@ -250,6 +250,38 @@ rm -f "$WP/net/wireless"
 check "wifi state: no /proc/net/wireless is none" "$(NEBULAOS_PROC="$WP" sh "$BB" wifi-state)" "none"
 grep -q 'memavail=$mem wifi=$wifi top=' "$BB" && pass "heartbeat line carries wifi=" || fail "heartbeat line without wifi="
 
+# Read one complete sample. The timeout also bounds a daemon blocked on its
+# next FIFO write; no dependency on whether the target shell has a builtin sleep.
+setup 2
+mkdir -p "$WORK/proc/sys/kernel/random"
+mkfifo "$WORK/pmsg.pipe" || exit 1
+sample() {
+	NEBULAOS_HEARTBEAT_INTERVAL=0 NEBULAOS_BLACKBOX_RUN_DIR="$WORK/run" \
+		NEBULAOS_PMSG="$WORK/pmsg.pipe" NEBULAOS_PROC="$WORK/proc" timeout 3 sh "$BB" heartbeat >/dev/null 2>&1 &
+	sampler=$!
+	timeout 5 awk '{print} /^hb / {exit}' "$WORK/pmsg.pipe" > "$WORK/ps/pmsg-ramoops-0" || fail "heartbeat sample timed out"
+	wait "$sampler" 2>/dev/null || :
+}
+echo test-boot > "$WORK/proc/sys/kernel/random/boot_id"
+printf 'cpu 123 0 0 0 0 0 0\ncpu0 100 2 3 400 1 4 5\ncpu1 20 0 3 85 1 6 7\n' > "$WORK/proc/stat"
+printf ' CPU0 CPU1\n 9: 999 0 INTC unrelated\n 31: 3210000000 0 INTC 13500000.otg\n 3: 90 40 CPU jz-mailbox\n 4: 0 12 CPU core_timerevent\n' > "$WORK/proc/interrupts"
+: > "$WORK/run/print-active"
+cp "$C.freeze" "$WORK/ps/console-ramoops-0"
+sample
+collect
+grep -qx 'progress up=123 boot_id=test-boot print_marker=1 cpu_ticks=cpu0:114/400,cpu1:36/85 irq_cpus=CPU0,CPU1 otg=3210000000,0 mbox=90,40 ost=0,12' "$L/crash/"*-FREEZE-pmsg-ramoops-0.txt \
+	&& pass "pre-reset per-CPU progress survives collect, matched by IRQ name" || fail "archived CPU/IRQ progress"
+grep -q '^LAST_HEARTBEAT=hb ' "$WORK/run/last-reset" && pass "progress preserves the normal heartbeat" || fail "normal heartbeat lost"
+rm -f "$WORK/run/print-active" "$WORK/proc/stat"
+printf ' CPU0 CPU1\n 4: 1 2 CPU core_timerevent\n' > "$WORK/proc/interrupts"
+sample
+grep -q '^progress .*print_marker=0 cpu_ticks=unavailable irq_cpus=CPU0,CPU1 otg=not-listed mbox=not-listed ost=1,2$' "$WORK/ps/pmsg-ramoops-0" \
+	&& pass "missing CPU stats do not hide IRQs; absent sources are not zero" || fail "partial progress evidence"
+rm -f "$WORK/proc/interrupts"
+sample
+grep -q 'irq_cpus=unavailable otg=unavailable mbox=unavailable ost=unavailable$' "$WORK/ps/pmsg-ramoops-0" \
+	&& pass "missing interrupt table is unavailable, not a quiet host" || fail "unavailable IRQ evidence"
+
 echo
 echo "blackbox-tests: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

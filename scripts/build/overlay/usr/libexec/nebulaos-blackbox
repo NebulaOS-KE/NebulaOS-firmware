@@ -14,7 +14,7 @@
 #               reset status, decide why the last boot ended, keep the
 #               evidence under logs/, empty pstore, show a notice after a
 #               freeze or crash.
-#   heartbeat   forever, from S03nebulaos-blackbox: every 10 s one line into
+#   heartbeat   forever, from S03nebulaos-blackbox: every 10 s a sample into
 #               /dev/pmsg0 (RAM, no eMMC wear) with load, memory and the
 #               processes that used the most CPU since the last line,
 #               real-time tasks included. SCHED_OTHER at nice 19, the lowest
@@ -23,6 +23,9 @@
 #               it running beside a runaway real-time task, which its lines
 #               then name (without PREEMPT_RT, hard-IRQ and softirq time is
 #               counted to the task they interrupted, not to irq/N threads).
+#               A companion progress line has the boot ID, print marker,
+#               CPU ticks and per-CPU USB, mailbox and timer IRQ counts.
+#               Compare successive samples at their monotonic up= values.
 #               In a kernel stall nothing runs; then the time of
 #               the last line is the evidence.
 #   shutdown    from S03nebulaos-blackbox stop (rcK): one "shutdown clean"
@@ -309,10 +312,52 @@ wifi_state() {
 		END { if (!f) printf "none" }' "$PROC/net/wireless" 2>/dev/null || echo none
 }
 
+# Absolute counters from the failing boot, not the boot that exports the zip.
+# cpu_ticks = executing (user+nice+system+hardirq+softirq) / idle, in USER_HZ.
+# IRQ counts follow irq_cpus; match action names, not boot-dependent Linux IRQs.
+progress_sample() {
+	awk -v proc="$PROC" '
+	function append(s, v) { return s (s == "" ? "" : ",") v }
+	BEGIN {
+		f = proc "/stat"
+		while ((rc = (getline < f)) > 0) {
+			if ($1 ~ /^cpu[0-9]+$/ && NF >= 8)
+				ticks = append(ticks, sprintf("%s:%.0f/%s", $1, $2+$3+$4+$7+$8, $5))
+		}
+		close(f)
+		if (rc < 0 || ticks == "") ticks = "unavailable"
+		f = proc "/interrupts"
+		while ((rc = (getline < f)) > 0) {
+			if ($1 ~ /^CPU[0-9]+$/) {
+				n = NF
+				for (i = 1; i <= n; i++) cpus = append(cpus, $i)
+				continue
+			}
+			if (!n || $1 !~ /^[0-9]+:$/) continue
+			if ($0 ~ /[ ,\t]13500000\.otg([ ,\t]|$)/) k = "otg"
+			else if ($0 ~ /[ ,\t]jz-mailbox([ ,\t]|$)/) k = "mbox"
+			else if ($0 ~ /[ ,\t]core_timerevent([ ,\t]|$)/) k = "ost"
+			else continue
+			v = ""
+			for (i = 2; i <= n+1; i++) {
+				if ($i !~ /^[0-9]+$/) { v = "unavailable"; break }
+				v = append(v, $i)
+			}
+			count[k] = v
+		}
+		close(f)
+		missing = (rc < 0 || !n) ? "unavailable" : "not-listed"
+		printf "cpu_ticks=%s irq_cpus=%s otg=%s mbox=%s ost=%s", ticks,
+			(n ? cpus : "unavailable"), ("otg" in count ? count["otg"] : missing),
+			("mbox" in count ? count["mbox"] : missing), ("ost" in count ? count["ost"] : missing)
+	}'
+}
+
 heartbeat() {
 	mkdir -p "$RUN_DIR" 2>/dev/null
 	prev="$RUN_DIR/heartbeat.prev"; next="$RUN_DIR/heartbeat.next"
 	: > "$prev"
+	IFS= read -r boot_id 2>/dev/null < "$PROC/sys/kernel/random/boot_id" || boot_id=unavailable
 	t0=$(cut -d. -f1 "$PROC/uptime")
 	while :; do
 		# A failing sleep (no memory to fork) must not become a busy loop.
@@ -325,7 +370,10 @@ heartbeat() {
 		run=$(cut -d' ' -f4 "$PROC/loadavg" | cut -d/ -f1)
 		mem=$(awk '/^MemAvailable:/ {print $2}' "$PROC/meminfo")
 		wifi=$(wifi_state)
-		echo "hb $(date -u +%Y-%m-%dT%H:%M:%SZ) up=$t1 load=$load run=$run memavail=$mem wifi=$wifi top=$top" > "$PMSG" 2>/dev/null
+		if [ -e "$RUN_DIR/print-active" ]; then printing=1; else printing=0; fi
+		progress=$(progress_sample) || progress="progress_error=read-failed"
+		printf '%s\n' "progress up=$t1 boot_id=$boot_id print_marker=$printing $progress" \
+			"hb $(date -u +%Y-%m-%dT%H:%M:%SZ) up=$t1 load=$load run=$run memavail=$mem wifi=$wifi top=$top" > "$PMSG" 2>/dev/null
 	done
 }
 
