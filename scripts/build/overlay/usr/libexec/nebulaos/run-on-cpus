@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# run-on-cpus SETTING_FILE STATE_FILE PROGRAM [ARGS...]
+# run-on-cpus CPUS STATE_FILE PROGRAM [ARGS...]
 #
 # #27 (2026-11-21, test build 2): start PROGRAM pinned to a set of CPUs, then
 # exec it (same pid, same executable), so every thread it creates later
@@ -10,14 +10,13 @@
 # lands on CPU0 under load stalls (WizardKnight: "Timer too close" twice in
 # 5 prints). CPU1 only takes timer/IPI interrupts.
 #
-# SETTING_FILE holds a CPU list ("1", "0-1", "1,0") or "none" (no pinning;
-# the A/B switch). Missing or empty means the default, "1". Anything wrong
-# (bad list, CPU not present, setaffinity failing) never stops the program:
-# it then starts unpinned and STATE_FILE says why.
+# CPUS is a CPU list ("1", "0-1", "1,0"). 1.0.6: S55klipper always passes
+# "1" - the test builds' A/B switch (a setting file on the data partition,
+# "none" = unpinned) is gone. Anything wrong (bad list, CPU not present,
+# setaffinity failing) never stops the program: it then starts unpinned and
+# STATE_FILE says why.
 import os
 import sys
-
-DEFAULT = "1"
 
 
 def parse(text):
@@ -37,20 +36,13 @@ def parse(text):
     return cpus
 
 
-def decide(setting_path):
+def decide(text):
     """(cpu set or None, state line)."""
-    try:
-        with open(setting_path) as handle:
-            text = handle.read().strip()
-    except OSError:
-        text = ""
-    text = text or DEFAULT
-    if text == "none":
-        return None, "requested=none applied=none"
+    text = text.strip()
     try:
         want = parse(text)
     except ValueError:
-        return None, "requested=%s applied=none error=bad-setting" % text
+        return None, "requested=%s applied=none error=bad-list" % text
     have = os.sched_getaffinity(0)
     if not want <= have:
         return None, "requested=%s applied=none error=cpu-not-present" % text
@@ -59,10 +51,10 @@ def decide(setting_path):
 
 def main(argv):
     if len(argv) < 4:
-        sys.stderr.write("usage: run-on-cpus SETTING_FILE STATE_FILE PROGRAM [ARGS...]\n")
+        sys.stderr.write("usage: run-on-cpus CPUS STATE_FILE PROGRAM [ARGS...]\n")
         return 64
-    setting, state, prog = argv[1], argv[2], argv[3:]
-    cpus, line = decide(setting)
+    cpus_text, state, prog = argv[1], argv[2], argv[3:]
+    cpus, line = decide(cpus_text)
     if cpus is not None:
         try:
             os.sched_setaffinity(0, cpus)

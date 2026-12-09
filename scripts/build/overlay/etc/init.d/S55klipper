@@ -30,13 +30,15 @@ PYTHON3=/usr/bin/python3
 # #27 (test build 2): klippy runs on CPU1, away from the device interrupts
 # that all land on CPU0 with interrupt migration off. The wrapper runs under
 # the same interpreter and execs it, so the pid and executable stay klippy's.
-# A/B switch: "none" (or another CPU list) in KLIPPY_CPUS_SETTING. If the
-# wrapper is missing, klippy starts unpinned as before.
+# 1.0.6: always CPU1 - the test builds' A/B switch (klippy-cpus on the data
+# partition) is gone; a file left there is ignored. If the wrapper is
+# missing, or CPU1 is not there, klippy starts unpinned (the state file says
+# why).
 RUN_ON_CPUS="${RUN_ON_CPUS:-/usr/libexec/nebulaos/run-on-cpus}"
-KLIPPY_CPUS_SETTING="${KLIPPY_CPUS_SETTING:-/usr/data/nebulaos/system/klippy-cpus}"
+KLIPPY_CPUS=1
 KLIPPY_CPUS_STATE="${KLIPPY_CPUS_STATE:-/run/nebulaos/klippy-cpus}"
 PIN=
-[ -r "$RUN_ON_CPUS" ] && PIN="-I $RUN_ON_CPUS $KLIPPY_CPUS_SETTING $KLIPPY_CPUS_STATE $PYTHON3"
+[ -r "$RUN_ON_CPUS" ] && PIN="-I $RUN_ON_CPUS $KLIPPY_CPUS $KLIPPY_CPUS_STATE $PYTHON3"
 
 # OOM priority policy (MEM-T07); without it, services still start, unadjusted.
 NEBULAOS_OOM_POLICY="${NEBULAOS_OOM_POLICY:-/etc/nebulaos-oom-policy.sh}"
