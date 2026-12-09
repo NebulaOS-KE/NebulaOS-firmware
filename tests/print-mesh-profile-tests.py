@@ -61,15 +61,24 @@ class Obj(dict):
     __getattr__ = dict.__getitem__
 
 
-def printer_ctx(objects=(), profiles=()):
-    return Obj({
+PRECISE_ARGS = "SAMPLES=2 SAMPLES_RESULT=average SAMPLES_TOLERANCE=0.05 SAMPLES_TOLERANCE_RETRIES=2"
+
+
+def printer_ctx(objects=(), profiles=(), precise=0, precise_module=True):
+    """precise: START_PRINT's precise_mesh for this print (#37, 1.0.6);
+    precise_module: [nebulaos_precise_mesh] loaded (its precise_args)."""
+    ctx = Obj({
         "configfile": Obj({"settings": {"bed_mesh": {}},
                            "config": Obj({"stepper_x": Obj({"position_max": "220"}),
                                           "stepper_y": Obj({"position_max": "220"})})}),
         "exclude_object": Obj({"objects": [Obj({"polygon": p}) for p in objects]}),
         "gcode_macro _START_END_PARAMS": Obj({"full_bed_mesh_above_percentage_full": 75.0}),
+        "gcode_macro START_PRINT": Obj({"precise_mesh": precise}),
         "bed_mesh": Obj({"profiles": {p: {} for p in profiles}}),
     })
+    if precise_module:
+        ctx["nebulaos_precise_mesh"] = Obj({"precise_args": PRECISE_ARGS})
+    return ctx
 
 
 FULL_VIA_ADAPTIVE = "BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=1000 PROFILE=adaptive START_PRINT=1"
@@ -100,6 +109,26 @@ class MacroTests(unittest.TestCase):
         out = render("_START_PRINT_BED_MESH", params={}, printer=printer_ctx())
         self.assertEqual(out, ["BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1",
                                "_START_PRINT_BED_MESH_UNSTAGE"])
+
+    def test_precise_mesh_adds_its_probe_args(self):
+        """#37 (1.0.6): precise_mesh=1 adds [nebulaos_precise_mesh]'s
+        precise_args to every print mesh; off, or without the module, the
+        lines are the ones above."""
+        small = [[[100, 100], [120, 100], [120, 120], [100, 120]]]
+        out = render("_START_PRINT_BED_MESH", params={}, printer=printer_ctx(small, precise=1))
+        self.assertEqual(out, ["BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1 "
+                               + PRECISE_ARGS, "_START_PRINT_BED_MESH_UNSTAGE"])
+        out = render("_START_PRINT_BED_MESH", params={"BED_MESH_ADAPTIVE": "0"},
+                     printer=printer_ctx(small, precise=1))
+        self.assertEqual(out, [FULL_VIA_ADAPTIVE + " " + PRECISE_ARGS,
+                               "_START_PRINT_BED_MESH_UNSTAGE"])
+        for ctx in (printer_ctx(small, precise=0), printer_ctx(small, precise=1, precise_module=False)):
+            out = render("_START_PRINT_BED_MESH", params={}, printer=ctx)
+            self.assertEqual(out[0], "BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1")
+        # a profile to load is loaded, precise or not
+        out = render("_START_PRINT_BED_MESH", params={"BED_MESH_PROFILE": "default"},
+                     printer=printer_ctx(precise=1))
+        self.assertEqual(out, ['BED_MESH_PROFILE LOAD="default"'])
 
     def test_explicit_profile_is_loaded_not_calibrated(self):
         out = render("_START_PRINT_BED_MESH", params={"BED_MESH_PROFILE": "default"},

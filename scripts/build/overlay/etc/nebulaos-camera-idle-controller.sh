@@ -277,6 +277,9 @@ nebulaos_camera_idle_uptime_cs() {
 # (status 2), and a wait that returns at once would make the loop spin. If
 # the read was refused, came back in under 30 ms, or the time cannot be
 # read, the FIFO is closed and every wait from then on is a `sleep`.
+# Runs under BusyBox ash on the printer, never dash: `read -t` is an ash
+# builtin there, and the first wait checks that it really waited.
+# shellcheck disable=SC3045
 nebulaos_camera_idle_wait() {
 	if [ -n "$CAM_WAIT_FD" ]; then
 		if [ -n "$CAM_WAIT_OK" ]; then

@@ -274,6 +274,9 @@ ndq_swc_uptime_cs() {
 # wait that returns at once would spin a CPU. If the read was refused, came
 # back in under 30 ms, or the time cannot be read, the FIFO is closed and
 # every wait from then on is a `sleep`, as before #41 (one log line).
+# Runs under BusyBox ash on the printer, never dash: `read -t` is an ash
+# builtin there, and the first wait checks that it really waited.
+# shellcheck disable=SC3045
 ndq_swc_wait() {
 	if [ -n "$SWC_WAIT_FD" ]; then
 		if [ -n "$SWC_WAIT_OK" ]; then
