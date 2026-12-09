@@ -16,18 +16,41 @@
 #   tools/verify-architecture.sh            # full
 #   tools/verify-architecture.sh --quick    # skip the slower tree scans
 #
+# Another tree (1.0.6): any repo can be pointed elsewhere, e.g. a worktree:
+#   tools/verify-architecture.sh --firmware _worktrees/fw-106 --screen _worktrees/screen-106
+#   options: --firmware --extensions --mcu --kernel --screen DIR
+# The default is each root checkout. The manifest is the firmware tree's.
+#
 # Exit: 0 = ARCHITECTURE_INVARIANTS_VALID=YES, 1 = NO.
 #
 set -uo pipefail
 export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
-
-QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 WORKSPACE_ROOT=$(cd "$(dirname "$SELF")/.." && pwd -P)
 FW=$WORKSPACE_ROOT/NebulaOS-firmware
 EX=$WORKSPACE_ROOT/NebulaOS-klipper-extensions
 MC=$WORKSPACE_ROOT/NebulaOS-klipper-mcu
+KR=$WORKSPACE_ROOT/NebulaOS-kernel
+SC=
+
+usage(){ echo "usage: verify-architecture.sh [--quick] [--firmware|--extensions|--mcu|--kernel|--screen DIR]..." >&2; exit 2; }
+QUICK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quick) QUICK=1 ;;
+    --firmware|--extensions|--mcu|--kernel|--screen)
+      [ $# -ge 2 ] && [ -d "$2" ] || { echo "verify-architecture.sh: $1 needs a directory" >&2; usage; }
+      d=$(cd "$2" && pwd -P)
+      case "$1" in
+        --firmware) FW=$d ;; --extensions) EX=$d ;; --mcu) MC=$d ;;
+        --kernel) KR=$d ;; --screen) SC=$d ;;
+      esac
+      shift ;;
+    *) usage ;;
+  esac
+  shift
+done
 DEPS=$FW/manifests/dependencies.conf
 
 PASS=0; FAILN=0; DOCONLY=0
@@ -42,6 +65,7 @@ man(){ local v; v=$(grep -E "^$1=" "$DEPS" 2>/dev/null | tail -1 | cut -d= -f2-)
 echo "ARCHITECTURE_VERIFICATION"
 echo "WORKSPACE_ROOT=$WORKSPACE_ROOT"
 echo "SOURCE_OF_TRUTH=$DEPS"
+[ "$FW" = "$WORKSPACE_ROOT/NebulaOS-firmware" ] || echo "FIRMWARE_TREE=$FW"
 echo "MODE=$([ "$QUICK" = 1 ] && echo quick || echo full)"
 echo
 
@@ -311,11 +335,12 @@ chk_pin(){ # repo_path pin label
     bad "shipping-pin-resolves:$label" "pin is not an ancestor of the active checkout"
   fi
 }
-chk_pin "$WORKSPACE_ROOT/NebulaOS-kernel"      "$(man KERNEL_PIN)"      "kernel"
+chk_pin "$KR"                                  "$(man KERNEL_PIN)"      "kernel"
 # Run 15: the screen app (GuppyScreen renamed NebulaScreen) - either checkout
 # name and either manifest variable, until the rename is complete everywhere.
-SCREEN_REPO=$WORKSPACE_ROOT/NebulaOS-nebulascreen
-[ -d "$SCREEN_REPO/.git" ] || SCREEN_REPO=$WORKSPACE_ROOT/NebulaOS-guppyscreen
+# -e, not -d: in a git worktree .git is a file (1.0.6).
+SCREEN_REPO=${SC:-$WORKSPACE_ROOT/NebulaOS-nebulascreen}
+[ -n "$SC" ] || [ -e "$SCREEN_REPO/.git" ] || SCREEN_REPO=$WORKSPACE_ROOT/NebulaOS-guppyscreen
 SCREEN_PIN=$(man NEBULASCREEN_PIN); [ "$SCREEN_PIN" = UNRESOLVED ] && SCREEN_PIN=$(man GUPPYSCREEN_PIN)
 chk_pin "$SCREEN_REPO" "$SCREEN_PIN" "screen"
 chk_pin "$EX"                                  "$EPIN"                  "extensions"
