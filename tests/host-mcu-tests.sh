@@ -367,19 +367,29 @@ if [ -n "$PLR_CANDIDATE" ] && [ -n "$JOURNAL_CANDIDATE" ]; then
     # defaults to False, and the resume command refuses physical resume
     # unless it is enabled. (The functional checks live in the extension's
     # own tests.)
+    # Since #30 (extensions 1.0.4 / NebulaOS 1.0.5) the physical resume runs
+    # in two halves around the "clean the nozzle" dialog, and its M24 is in
+    # the Continue half, build_physical_continue_lines (build_physical_
+    # resume_lines = prepare + continue). NEBULAOS_PLR_CONTINUE only runs
+    # after _prepare_physical, which the physical_resume check guards.
     m24_lines=$(grep -nE '(lines\.append|run_script_from_command)\("M24' "$PLR_CANDIDATE" | cut -d: -f1)
-    phys_start=$(grep -n '^def build_physical_resume_lines' "$PLR_CANDIDATE" | cut -d: -f1)
-    phys_end=$(awk -v s="$phys_start" 'NR>s && /^(def|class) /{print NR; exit}' "$PLR_CANDIDATE")
+    m24_funcs=$(for n in $m24_lines; do
+        awk -v n="$n" 'NR<=n && /^(def|class) /{f=$2} NR==n{sub(/\(.*/, "", f); print f}' "$PLR_CANDIDATE"
+    done | sort -u | tr '\n' ' ')
     m24_ok=yes
-    [ -n "$m24_lines" ] && [ -n "$phys_start" ] && [ -n "$phys_end" ] || m24_ok=no
-    for n in $m24_lines; do
-        [ "$n" -gt "$phys_start" ] && [ "$n" -lt "$phys_end" ] || m24_ok=no
+    [ -n "$m24_lines" ] || m24_ok=no
+    for f in $m24_funcs; do
+        case "$f" in build_physical_continue_lines|build_physical_resume_lines) ;; *) m24_ok=no ;; esac
     done
     if [ "$m24_ok" = yes ]; then
-        pass "nebulaos_power_loss_recovery.py emits M24 only from the opt-in physical resume (build_physical_resume_lines)"
+        pass "nebulaos_power_loss_recovery.py emits M24 only from the opt-in physical resume (${m24_funcs% })"
     else
-        fail "nebulaos_power_loss_recovery.py emits M24 outside build_physical_resume_lines (lines: ${m24_lines:-none})"
+        fail "nebulaos_power_loss_recovery.py emits M24 outside the physical resume builders (lines: ${m24_lines:-none}, in: ${m24_funcs:-none})"
     fi
+    grep -q 'def cmd_NEBULAOS_PLR_CONTINUE' "$PLR_CANDIDATE" \
+       && awk '/def cmd_NEBULAOS_PLR_CONTINUE/{f=1} f&&/_require_waiting\(/{print "ok"; exit} f&&/^    def /&&!/cmd_NEBULAOS_PLR_CONTINUE/{exit}' "$PLR_CANDIDATE" | grep -q ok \
+       && pass "NEBULAOS_PLR_CONTINUE (the M24 half) runs only after a prepared physical resume" \
+       || fail "NEBULAOS_PLR_CONTINUE does not require a prepared physical resume"
     if grep -q "config.getboolean('physical_resume', False)" "$PLR_CANDIDATE" \
        && grep -q 'if physical and not self.physical_resume' "$PLR_CANDIDATE"; then
         pass "physical resume (the only M24 path) is off by default and refused unless enabled"
