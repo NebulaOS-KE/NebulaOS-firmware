@@ -1,9 +1,9 @@
 #!/bin/sh
 #
 # Offline, repeatable tests for scripts/build/overlay/etc/nebulaos-wifi-
-# power-save.sh (pre-qualification mission Phase A5, 2026-07-31). Sources
-# the actual production library. Fakes `iw` on PATH so no real Wi-Fi
-# interface is needed.
+# power-save.sh (Phase A5 2026-07-31; default power save OFF = P1 since
+# 1.0.6, 2026-12-09). Sources the actual production library. Fakes `iw` on
+# PATH so no real Wi-Fi interface is needed.
 #
 # Usage: sh tests/nebulaos-wifi-power-save-tests.sh
 
@@ -61,13 +61,24 @@ export FAKE_IW_LOG FAKE_IW_PS_STATE
 PATH="$FAKE_BIN:$PATH"
 export PATH
 
-# --- Test 1: no marker present -> requested mode is P0. ---
+# --- Test 1: no marker present -> requested mode is P1 (the default since
+# 1.0.6: power save off). ---
 MARKER="$WORK/marker-absent"
+mode=$(nebulaos_wifi_ps_requested_mode "$MARKER")
+if [ "$mode" = "P1" ]; then
+	pass
+else
+	fail "requested mode with no marker file was '$mode', expected P1 (default)"
+fi
+
+# --- Test 1b: marker containing P0 -> requested mode is P0 (the way back). ---
+MARKER="$WORK/marker-p0"
+printf 'P0\n' > "$MARKER"
 mode=$(nebulaos_wifi_ps_requested_mode "$MARKER")
 if [ "$mode" = "P0" ]; then
 	pass
 else
-	fail "requested mode with no marker file was '$mode', expected P0"
+	fail "requested mode with a P0 marker was '$mode', expected P0"
 fi
 
 # --- Test 2: marker containing P1 -> requested mode is P1. ---
@@ -80,25 +91,45 @@ else
 	fail "requested mode with a P1 marker was '$mode', expected P1"
 fi
 
-# --- Test 3: an unrecognized marker value fails safe to P0, not some
-# unintended state. ---
+# --- Test 3: an unrecognized or empty marker falls back to the default
+# P1, never to some unintended state. ---
 MARKER="$WORK/marker-garbage"
 printf 'banana\n' > "$MARKER"
 mode=$(nebulaos_wifi_ps_requested_mode "$MARKER")
-if [ "$mode" = "P0" ]; then
+if [ "$mode" = "P1" ]; then
 	pass
 else
-	fail "an unrecognized marker value produced '$mode' instead of failing safe to P0"
+	fail "an unrecognized marker value produced '$mode' instead of the default P1"
+fi
+MARKER="$WORK/marker-empty"
+: > "$MARKER"
+mode=$(nebulaos_wifi_ps_requested_mode "$MARKER")
+if [ "$mode" = "P1" ]; then
+	pass
+else
+	fail "an empty marker produced '$mode' instead of the default P1"
 fi
 
 # --- Test 4: P0 apply does not call `iw ... set power_save` at all. ---
 : > "$FAKE_IW_LOG"
-NEBULAOS_WIFI_PS_MARKER="$WORK/marker-absent-2"
+NEBULAOS_WIFI_PS_MARKER="$WORK/marker-p0-2"
+printf 'P0\n' > "$NEBULAOS_WIFI_PS_MARKER"
 nebulaos_wifi_ps_apply testif >/dev/null
 if ! grep -q "set power_save" "$FAKE_IW_LOG"; then
 	pass
 else
-	fail "P0 (default) apply unexpectedly called 'iw ... set power_save': $(cat "$FAKE_IW_LOG")"
+	fail "P0 apply unexpectedly called 'iw ... set power_save': $(cat "$FAKE_IW_LOG")"
+fi
+
+# --- Test 4b: with no marker (the default), apply turns power save off. ---
+: > "$FAKE_IW_LOG"
+echo "on" > "$FAKE_IW_PS_STATE"
+NEBULAOS_WIFI_PS_MARKER="$WORK/marker-absent-2"
+nebulaos_wifi_ps_apply testif >/dev/null
+if grep -q "dev testif set power_save off" "$FAKE_IW_LOG" && [ "$(nebulaos_wifi_ps_effective_state testif)" = "off" ]; then
+	pass
+else
+	fail "default (no marker) apply did not turn power save off: $(cat "$FAKE_IW_LOG")"
 fi
 
 # --- Test 5: P1 apply calls `iw dev <iface> set power_save off`. ---
@@ -141,6 +172,45 @@ if [ "$not_found_state" = "unknown" ]; then
 	pass
 else
 	fail "effective_state did not report 'unknown' when iw is unavailable (got '$not_found_state')"
+fi
+
+# --- Test 7b: the CLI (usr/libexec/nebulaos-wifi-power-save), run as a
+# copy that sources this repo's library: off/on write the marker and apply
+# it at once, verify agrees, an unknown command is refused. ---
+CLI_SRC="$SCRIPT_DIR/../scripts/build/overlay/usr/libexec/nebulaos-wifi-power-save"
+CLI="$WORK/nebulaos-wifi-power-save"
+sed "s|^\. /etc/nebulaos-wifi-power-save\.sh\$|. \"$LIB\"|" "$CLI_SRC" > "$CLI"
+if grep -q "^\. \"$LIB\"\$" "$CLI"; then
+	pass
+else
+	fail "could not point the CLI copy at the repo library (source line changed?)"
+fi
+CLI_MARKER="$WORK/cli/maintenance/wifi-power-save-mode"
+echo "on" > "$FAKE_IW_PS_STATE"; : > "$FAKE_IW_LOG"
+if NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" off testif >/dev/null 2>&1 &&
+	[ "$(cat "$CLI_MARKER")" = "P1" ] && [ "$(cat "$FAKE_IW_PS_STATE")" = "off" ] &&
+	NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" verify testif >/dev/null 2>&1; then
+	pass
+else
+	fail "CLI off: marker '$(cat "$CLI_MARKER" 2>/dev/null)', state '$(cat "$FAKE_IW_PS_STATE")', iw: $(cat "$FAKE_IW_LOG")"
+fi
+if NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" on testif >/dev/null 2>&1 &&
+	[ "$(cat "$CLI_MARKER")" = "P0" ] && [ "$(cat "$FAKE_IW_PS_STATE")" = "on" ] &&
+	NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" verify testif >/dev/null 2>&1; then
+	pass
+else
+	fail "CLI on: marker '$(cat "$CLI_MARKER" 2>/dev/null)', state '$(cat "$FAKE_IW_PS_STATE")'"
+fi
+if NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" enable-experiment testif >/dev/null 2>&1 &&
+	[ "$(cat "$CLI_MARKER")" = "P1" ] && [ "$(cat "$FAKE_IW_PS_STATE")" = "off" ]; then
+	pass
+else
+	fail "CLI enable-experiment is no longer an alias of off"
+fi
+if NEBULAOS_WIFI_PS_MARKER="$CLI_MARKER" sh "$CLI" bogus testif >/dev/null 2>&1; then
+	fail "CLI accepted an unknown command"
+else
+	pass
 fi
 
 # --- Test 8: apply never aborts the caller even when iw fails (never

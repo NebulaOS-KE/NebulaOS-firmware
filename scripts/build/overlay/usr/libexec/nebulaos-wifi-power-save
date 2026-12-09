@@ -1,21 +1,34 @@
 #!/bin/sh
-# NebulaOS Wi-Fi power-save qualification CLI (pre-qualification mission
-# Phase A5, 2026-07-31). Thin wrapper around
-# /etc/nebulaos-wifi-power-save.sh for interactive/scripted use during
-# Phase B4's hardware A/B testing. Never applied automatically outside of
-# what /etc/init.d/S01wifi already does at boot per the current marker
-# state - this CLI only lets an operator inspect or change that marker,
-# and immediately re-apply it without a reboot.
+# NebulaOS Wi-Fi radio power save CLI. Thin wrapper around
+# /etc/nebulaos-wifi-power-save.sh: inspect or change its marker and apply
+# it at once, without a reboot (S01wifi applies the marker at every boot).
+# Default since 1.0.6: power save off (P1, no marker needed).
+#
+#   status  requested mode, effective state, marker file
+#   off     power save off, now and at every boot (marker P1 = the default)
+#   on      power save on, now and at every boot (marker P0 = the kernel
+#           default; the way back)
+#   verify  exit 0 when the effective state matches the requested mode
+#
+# enable-experiment / disable-experiment are the 2026-07 (Phase A5/B4)
+# names of off / on, kept so older notes still work.
 
 . /etc/nebulaos-wifi-power-save.sh
 
 usage() {
-	echo "usage: $0 {status|enable-experiment|disable-experiment|verify} [iface]" >&2
+	echo "usage: $0 {status|off|on|verify} [iface]" >&2
 	exit 1
 }
 
 CMD="${1:-}"
 IFACE="${2:-wlan0}"
+
+write_marker() {
+	mkdir -p "$(dirname "$NEBULAOS_WIFI_PS_MARKER")" &&
+		printf '%s\n' "$1" > "$NEBULAOS_WIFI_PS_MARKER" && return 0
+	echo "error: could not write $NEBULAOS_WIFI_PS_MARKER" >&2
+	exit 1
+}
 
 case "$CMD" in
 	status)
@@ -25,19 +38,19 @@ case "$CMD" in
 		echo "effective_state=$effective"
 		echo "marker_file=$NEBULAOS_WIFI_PS_MARKER"
 		;;
-	enable-experiment)
-		mkdir -p "$(dirname "$NEBULAOS_WIFI_PS_MARKER")"
-		printf 'P1\n' > "$NEBULAOS_WIFI_PS_MARKER"
-		echo "P1 marker written - applying immediately (also takes effect on next boot without needing this)"
+	off|enable-experiment)
+		write_marker P1
+		echo "power save off requested (marker P1, the default) - applying now; every boot applies it too"
 		nebulaos_wifi_ps_apply "$IFACE"
 		;;
-	disable-experiment)
-		rm -f "$NEBULAOS_WIFI_PS_MARKER"
-		echo "marker removed - reverting to P0 (firmware default) immediately"
+	on|disable-experiment)
+		write_marker P0
+		echo "power save on requested (marker P0) - applying now; every boot leaves it at the default (on)"
 		if iw dev "$IFACE" set power_save on 2>/dev/null; then
-			echo "power_save on (firmware default) restored on $IFACE"
+			echo "power_save on applied on $IFACE"
 		else
-			echo "warning: could not explicitly restore power_save on for $IFACE - a reboot will still return to the default" >&2
+			echo "warning: could not set power_save on for $IFACE now - the next boot leaves it at the default (on)" >&2
+			exit 1
 		fi
 		;;
 	verify)

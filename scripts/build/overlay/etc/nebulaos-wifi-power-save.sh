@@ -1,44 +1,46 @@
 #!/bin/sh
-# NebulaOS Wi-Fi power-save qualification mode (pre-qualification mission
-# Phase A5, 2026-07-31 - see docs/NEBULAOS_CAMERA_USB_RT_SOURCE_ANALYSIS.md
-# sec 18.8/18.17 for the source-grounded rationale).
+# NebulaOS Wi-Fi radio power save (802.11 power save of the Cypress
+# CYW43438, mainline brcmfmac). Left alone, it is ON: the kernel default
+# (CONFIG_CFG80211_DEFAULT_PS=y) plus the chip firmware's PM_FAST mode.
+# brcmfmac has no module parameter for it; the control is the standard
+# nl80211/iw `set power_save` path.
 #
-# NebulaOS's Wi-Fi chip (Cypress CYW43438, mainline brcmfmac) runs its
-# default firmware PM_FAST 802.11 power-save mode unmodified today (no
-# explicit override anywhere in this project) - brcmfmac has no dedicated
-# module parameter for this, the only real control surface is the
-# standard nl80211/iw `set power_save` path. This is NOT yet a production
-# decision either way (see the mission's own fixed-decisions list) - this
-# is a controlled qualification mode for later hardware A/B testing
-# (Phase B4), never applied unless an explicit experimental marker is
-# present.
+# Not the same as the SDIO BUS sleep between the processor and the chip:
+# that one is off since 1.0.2 (etc/udev/rules.d/60-nebulaos-no-sleep.rules).
 #
-# Variants:
-#   P0 (default/absent marker) - current firmware default (PM_FAST), no
-#       override applied at all. This is what every build ships until a
-#       real hardware A/B test selects otherwise.
-#   P1 - `iw dev wlan0 set power_save off` applied at boot.
+# DEFAULT SINCE 1.0.6 (decided 2026-12-09): power save OFF (P1). It was a
+# marker-only experiment since 2026-07-31 (pre-qualification Phase A5,
+# docs/NEBULAOS_CAMERA_USB_RT_SOURCE_ANALYSIS.md sec 18.8/18.17). The July
+# A/B (docs/NEBULAOS_WIFI_CAMERA_RT_LIVE_QUALIFICATION_REPORT.md, Phase B4)
+# measured less network lag with it off: ping P95 20.3 -> 14.1 ms, P99
+# 31.4 -> 25.9 ms, same median, no loss either way. A #41 reporter also saw
+# a smoother camera stream with it off. Cost: a little more power in the
+# Wi-Fi chip (not measured; the printer runs from mains). It is not shown to
+# be the #41 freeze cause: no Wi-Fi work or SDIO transfer was in progress at
+# any recorded freeze.
 #
-# Marker file lives under the persistent partition's maintenance area,
-# never in normal user-facing configuration - this is an experimental
-# qualification control, not a shipped feature, until Phase B7 freezes a
-# decision.
+# Modes (marker file below, persistent partition):
+#   P1 (the default: no marker, or anything but P0 in it) -
+#       `iw dev wlan0 set power_save off` at every boot (S01wifi, before
+#       wpa_supplicant starts).
+#   P0 - no override: the default above, power save on. The way back.
+# /usr/libexec/nebulaos-wifi-power-save {status|off|on|verify} changes the
+# marker and applies it at once.
 
 NEBULAOS_WIFI_PS_MARKER="${NEBULAOS_WIFI_PS_MARKER:-/usr/data/nebulaos/maintenance/wifi-power-save-mode}"
 
-# Prints the currently-requested mode (P0 or P1) - P0 if the marker is
-# absent or contains anything else unrecognized (fail safe to the
-# production default, never fail open into an unintended experimental
-# state).
+# Prints the currently-requested mode (P0 or P1): P0 only when the marker
+# says exactly P0, otherwise P1 - an absent, empty or unrecognized marker
+# falls back to the default (power save off).
 nebulaos_wifi_ps_requested_mode() {
 	marker="${1:-$NEBULAOS_WIFI_PS_MARKER}"
 	if [ -f "$marker" ]; then
 		mode=$(cat "$marker" 2>/dev/null)
 		case "$mode" in
-			P1) printf 'P1'; return 0 ;;
+			P0) printf 'P0'; return 0 ;;
 		esac
 	fi
-	printf 'P0'
+	printf 'P1'
 }
 
 # Prints the real, currently-effective power-save state for an interface,
@@ -66,17 +68,17 @@ nebulaos_wifi_ps_apply() {
 	iface="${1:-wlan0}"
 	requested=$(nebulaos_wifi_ps_requested_mode)
 	case "$requested" in
-		P1)
-			if iw dev "$iface" set power_save off 2>/dev/null; then
-				echo "nebulaos-wifi-power-save: P1 applied - power_save off on $iface"
-				return 0
-			fi
-			echo "nebulaos-wifi-power-save: P1 requested but 'iw dev $iface set power_save off' failed - leaving firmware default in effect" >&2
-			return 1
+		P0)
+			echo "nebulaos-wifi-power-save: P0 (marker) - no override, power save stays at the default (on) on $iface"
+			return 0
 			;;
 		*)
-			echo "nebulaos-wifi-power-save: P0 (default) - no override applied on $iface"
-			return 0
+			if iw dev "$iface" set power_save off 2>/dev/null; then
+				echo "nebulaos-wifi-power-save: P1 (default) applied - power_save off on $iface"
+				return 0
+			fi
+			echo "nebulaos-wifi-power-save: P1 (default) but 'iw dev $iface set power_save off' failed - power save stays at the default (on)" >&2
+			return 1
 			;;
 	esac
 }
