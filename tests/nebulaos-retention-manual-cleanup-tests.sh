@@ -64,7 +64,10 @@ check "dry run exits 0" '[ $rc -eq 0 ]'
 check "dry run deletes nothing" '[ -f "$R/printer_data/logs/klippy.log.1" ] && [ -d "$R/system/migration-backups/20261029T100000Z" ] && [ -d "$D/pip-cache" ]'
 L="$R/maintenance/retention.log"
 check "dry run lists a rotated log" 'grep -q "would delete (rotated-log): $R/printer_data/logs/klippy.log.1" "$L"'
-check "dry run lists the older migration events" '[ "$(grep "would delete (old-migration-backup)" "$L" | sort -u | wc -l)" -eq 2 ]'
+# The manual run prunes twice (KEEP, then 1), so a dry run lists the oldest
+# event twice; count distinct events with the timestamp cut off - two passes
+# that straddle a second boundary otherwise count it twice (seen under load).
+check "dry run lists the older migration events" '[ "$(grep "would delete (old-migration-backup)" "$L" | cut -d" " -f2- | sort -u | wc -l)" -eq 2 ]'
 check "dry run lists the pip cache" 'grep -q "would delete (pip-cache): $D/pip-cache" "$L"'
 
 # --- real run ----------------------------------------------------------------------
