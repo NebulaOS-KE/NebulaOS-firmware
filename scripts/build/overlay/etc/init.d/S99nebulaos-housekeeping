@@ -5,7 +5,7 @@
 #   - save the clock (S01restore-clock restores it at the next boot)
 #   - refresh printer_data/logs/nebulaos-state.txt (versions, slots, MCU,
 #     storage) so Mainsail's own "download as zip" of the logs carries it
-#   - G69: Debug logging back to Info after 24 hours
+#   - G69: Verbose logging back to the default after 24 hours (Debug stays, 1.0.6)
 #   - G66: the retention job (logs, old backups, old uploaded system images),
 #     skipped while printing; S45 still runs it at boot
 #   - G65: a settings snapshot when the settings changed since the newest one

@@ -2365,7 +2365,8 @@ class LogsTests(unittest.TestCase):
         self.assertIn("Moonraker (verbose only, at its next start)", st["applies_to"])
         self.assertIn("black box detail (debug and verbose)", st["applies_to"])
 
-    def test_verbose_expires_like_debug(self):
+    def test_verbose_expires_after_24_hours(self):
+        """Verbose (its Moonraker log is very large) still ends by itself."""
         now = 1792100000
         open(self.l.LEVEL_FILE, "w").write("verbose\n")
         open(self.l.DEBUG_SINCE_FILE, "w").write("%d\n" % now)
@@ -2424,17 +2425,44 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(out["history"], ["line %d" % i for i in range(5, 15)])
         self.assertIn('"reason": "FREEZE"', self.l.state_text())
 
-    def test_debug_expires_after_24_hours(self):
-        """G69: a forgotten Debug never stays on; a level set before the
-        clock was valid starts its 24 hours once the clock is right."""
+    def test_debug_stays_until_switched_off(self):
+        """1.0.6 (Tim): Debug no longer ends after 24 hours - a freeze tester
+        sets it once. An old start time (left by 1.0.5) changes nothing."""
         now = 1792100000
-        open(self.l.LEVEL_FILE, "w").write("debug\n")             # set before the clock
+        open(self.l.LEVEL_FILE, "w").write("debug\n")
+        open(self.l.DEBUG_SINCE_FILE, "w").write("%d\n" % (now - 10 ** 6))
+        self.assertNotIn("debug_until", self.l.status())
+        for when in (1583020800, now, now + 86400, now + 10 ** 7):
+            out = self.l.expire_debug(now=when)
+            self.assertEqual((out["result"], out["level"]), ("UNCHANGED", "debug"))
+        self.assertEqual(self.l.get_level(), "debug")
+
+    def test_set_debug_keeps_no_end_time(self):
+        self.l.set_level("verbose")
+        self.assertTrue(os.path.exists(self.l.DEBUG_SINCE_FILE))
+        self.assertIn("debug_until", self.l.status())
+        self.l.set_level("debug")                                # Verbose -> Debug: no end
+        self.assertFalse(os.path.exists(self.l.DEBUG_SINCE_FILE))
+        self.assertNotIn("debug_until", self.l.status())
+
+    def test_verbose_set_before_the_clock(self):
+        """G69: a Verbose set before the clock was valid starts its 24 hours
+        once the clock is right - never from an old start time."""
+        now = 1792100000
+        open(self.l.DEBUG_SINCE_FILE, "w").write("%d\n" % (now - 10 ** 6))   # from a 1.0.5 Debug
+        real_time = self.l.time.time
+        self.l.time.time = lambda: 1583020800                    # no valid clock yet
+        try:
+            self.l.set_level("verbose")
+        finally:
+            self.l.time.time = real_time
+        self.assertFalse(os.path.exists(self.l.DEBUG_SINCE_FILE))
         self.assertEqual(self.l.expire_debug(now=1583020800)["result"], "UNCHANGED")
         self.assertEqual(self.l.expire_debug(now=now)["result"], "UNCHANGED")
-        self.assertEqual(open(self.l.LEVEL_FILE).read(), "debug\n")
+        self.assertEqual(open(self.l.LEVEL_FILE).read(), "verbose\n")
         self.assertEqual(open(self.l.DEBUG_SINCE_FILE).read().strip(), str(now))
         self.assertEqual(self.l.status()["debug_until"], now + 86400)
-        self.assertEqual(self.l.expire_debug(now=now + 86399)["level"], "debug")
+        self.assertEqual(self.l.expire_debug(now=now + 86399)["level"], "verbose")
         out = self.l.expire_debug(now=now + 86400)
         self.assertEqual((out["result"], self.l.get_level()), ("EXPIRED", "info"))
         self.assertNotIn("debug_until", self.l.status())
@@ -2536,9 +2564,9 @@ class LogsTests(unittest.TestCase):
         out = self.l.expire_debug(now=1792100000)                # in step: nothing to do
         self.assertNotIn("screen_restart", out)
 
-    def test_expired_debug_takes_the_screen_along(self):
-        self._screen("debug")
-        open(self.l.LEVEL_FILE, "w").write("debug\n")
+    def test_expired_verbose_takes_the_screen_along(self):
+        self._screen("debug")                                    # Verbose = the screen's debug
+        open(self.l.LEVEL_FILE, "w").write("verbose\n")
         open(self.l.DEBUG_SINCE_FILE, "w").write("1792100000\n")
         out = self.l.expire_debug(now=1792100000 + 86400)
         self.assertEqual((out["result"], self._screen_level()), ("EXPIRED", "info"))

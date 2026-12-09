@@ -18,7 +18,8 @@ for pair in "info:-l 7" "warning:-l 5" "debug:-l 8" ":-l 7" "nonsense:-l 7"; do
 	args=$(NEBULAOS_LOG_LEVEL_FILE="$W/level" sh -c ". '$O/etc/default/syslogd' 2>/dev/null; echo \"\$SYSLOGD_ARGS\"")
 	case "$args" in *"$want") pass ;; *) fail "level '$lvl' gave '$args'" ;; esac
 done
-grep -q 'log-level 2>/dev/null)" = debug ] && MOONRAKER_VERBOSE=-v' "$O/etc/init.d/S56moonraker" && pass || fail "moonraker -v at debug"
+# 1.0.5: Moonraker's very large -v log at Verbose only (no longer at Debug)
+grep -q 'log-level 2>/dev/null)" = verbose ] && MOONRAKER_VERBOSE=-v' "$O/etc/init.d/S56moonraker" && pass || fail "moonraker -v at verbose"
 grep -q 'mg_debug "adj ' "$O/usr/libexec/nebulaos-memguard" && grep -q 'logger -t memguard -p user.debug' "$O/usr/libexec/nebulaos-memguard" \
 	&& pass || fail "memguard adj lines not at debug priority"
 

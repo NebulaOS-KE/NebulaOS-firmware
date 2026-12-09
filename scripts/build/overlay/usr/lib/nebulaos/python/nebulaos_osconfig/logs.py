@@ -4,9 +4,10 @@
 #   log level   info | warning | debug | verbose, one setting for the system
 #               log (syslogd -l), the screen, the kernel black box's detail
 #               level (debug and verbose) and Moonraker (-v at verbose only:
-#               its debug log is huge). Klipper has no log levels. Debug and
-#               verbose go back to the image's default after 24 hours. The
-#               default is /etc/nebulaos/log-level-default: info in a
+#               its debug log is huge). Klipper has no log levels. Verbose
+#               goes back to the image's default after 24 hours; Debug stays
+#               until it is switched off (1.0.6: freeze testers set it once).
+#               The default is /etc/nebulaos/log-level-default: info in a
 #               release, debug in a test build (1.0.5).
 #   state file  printer_data/logs/nebulaos-state.txt: versions, slots, MCU,
 #               boot, storage, memory - written at boot, every 30 minutes and
@@ -25,14 +26,18 @@ import zipfile
 from . import common, image, mcu, network, system, wifi
 
 LEVELS = ("info", "warning", "debug", "verbose")
-# 1.0.5: the levels with the black box detail on, which end after DEBUG_HOURS.
+# 1.0.5: the levels with the black box detail on.
 DETAILED = ("debug", "verbose")
+# 1.0.6 (Tim): only Verbose ends by itself after DEBUG_HOURS - its Moonraker
+# log is very large. Debug stays until it is switched off, so a freeze tester
+# sets it once (the screen says it is on).
+EXPIRING = ("verbose",)
 LEVEL_FILE = os.environ.get("NEBULAOS_LOG_LEVEL_FILE",
                             os.path.join(common.NEBULAOS_ROOT, "system", "log-level"))
-# The level when none was chosen (or the file is broken), and the level Debug
-# and Verbose go back to. Image-owned: info in a release, debug in a test build.
+# The level when none was chosen (or the file is broken), and the level
+# Verbose goes back to. Image-owned: info in a release, debug in a test build.
 DEFAULT_FILE = os.environ.get("NEBULAOS_LOG_LEVEL_DEFAULT_FILE", "/etc/nebulaos/log-level-default")
-# When Debug or Verbose was switched on (epoch). Separate file: log-level
+# When Verbose was switched on (epoch). Separate file: log-level
 # itself stays one word, read by S01syslogd's defaults, S03nebulaos-blackbox
 # and S56moonraker.
 DEBUG_SINCE_FILE = os.environ.get("NEBULAOS_LOG_DEBUG_SINCE_FILE", LEVEL_FILE + ".debug-since")
@@ -97,7 +102,7 @@ def default_level():
 
 
 def _read_level():
-    """(level, epoch Debug/Verbose was switched on or None)."""
+    """(level, epoch Verbose was switched on or None)."""
     try:
         with open(LEVEL_FILE) as handle:
             level = handle.read().strip()
@@ -105,7 +110,7 @@ def _read_level():
         level = ""
     level = level if level in LEVELS else default_level()
     set_at = None
-    if level in DETAILED:
+    if level in EXPIRING:
         try:
             with open(DEBUG_SINCE_FILE) as handle:
                 raw = handle.read().strip()
@@ -127,21 +132,22 @@ def status():
            "applies_to": ["system log", "screen", "black box detail (debug and verbose)",
                           "Moonraker (verbose only, at its next start)"],
            "not_applicable": ["Klipper (no log levels)"]}
-    # "debug_until": when Debug or Verbose ends (the screen shows it).
-    if level in DETAILED and level != default and set_at:
+    # "debug_until": when Verbose ends (the screen shows it). Debug has none.
+    if level in EXPIRING and level != default and set_at:
         out["debug_until"] = set_at + DEBUG_HOURS * 3600
     return out
 
 
 def expire_debug(now=None):
-    """G69: detailed logging (Debug, and Verbose since 1.0.5) goes back to the
-    image's default level after DEBUG_HOURS, so a forgotten level never fills
-    the disk. A level set before the clock was valid gets its start time now.
-    A level equal to the default (Debug in a test build) never expires."""
+    """G69: Verbose goes back to the image's default level after DEBUG_HOURS,
+    so its very large Moonraker log never fills the disk when forgotten. A
+    level set before the clock was valid gets its start time now. Debug no
+    longer expires (1.0.6, Tim: stays until switched off); a level equal to
+    the default never expires."""
     now = int(time.time()) if now is None else now
     level, set_at = _read_level()
     default = default_level()
-    if level not in DETAILED or level == default or now < _CLOCK_VALID:
+    if level not in EXPIRING or level == default or now < _CLOCK_VALID:
         return dict({"result": "UNCHANGED", "level": level}, **_screen_follow())
     if set_at is None:
         common.atomic_write(DEBUG_SINCE_FILE, "%d\n" % now)
@@ -205,9 +211,12 @@ def set_level(level):
     os.makedirs(os.path.dirname(LEVEL_FILE), exist_ok=True)
     common.atomic_write(LEVEL_FILE, level + "\n")
     now = int(time.time())
-    if level in DETAILED and now >= _CLOCK_VALID:
+    if level in EXPIRING and now >= _CLOCK_VALID:
         common.atomic_write(DEBUG_SINCE_FILE, "%d\n" % now)
-    elif level not in DETAILED:
+    else:
+        # Not expiring, or no valid clock yet: expire_debug gives Verbose its
+        # start time once the clock is right - never an old start time (a
+        # 1.0.5 Debug left one behind).
         try:
             os.unlink(DEBUG_SINCE_FILE)
         except OSError:
