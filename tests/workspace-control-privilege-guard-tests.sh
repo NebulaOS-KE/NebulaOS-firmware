@@ -393,6 +393,18 @@ REASON=""
 echo "[ regression: guards that predate this boundary ]"
 run_case ctl DENY nebula-verifier  0 "verifier may not commit"     "git -C $ROOT/NebulaOS-firmware commit -m x" "READ-ONLY with respect to source"
 run_case ctl DENY nebula-architect 0 "architect may not write"     "rm -rf $ROOT/NebulaOS-firmware/tests" "READ-ONLY with respect to source"
+# 1.0.6 RC verifier finding: a command after "word;" or a newline was never
+# classified (shlex glued the separator to the word before it).
+R1="READ-ONLY with respect to source"
+run_case ctl DENY nebula-verifier  0 "verifier: assignment; git commit"   "F=$ROOT/NebulaOS-firmware; git -C \$F commit -m y" "$R1"
+run_case ctl DENY nebula-verifier  0 "verifier: ls; rm"                   "ls; rm -f $ROOT/x" "$R1"
+run_case ctl DENY nebula-verifier  0 "verifier: newline then git push"    "true
+git -C $ROOT/NebulaOS-firmware push" "$R1"
+run_case ctl DENY nebula-architect 0 "architect: rm in a substitution"    "echo \$(rm -f $ROOT/x)" "$R1"
+run_case ctl DENY nebula-architect 0 "architect: env-prefixed rm"         "env A=1 rm -f $ROOT/x" "$R1"
+run_case ctl DENY nebula-verifier  0 "verifier: subshell commit"          "(cd $ROOT/NebulaOS-firmware && git commit -m y)" "$R1"
+run_case ctl ALLOW nebula-verifier 0 "verifier: assignment; read-only git" "F=$ROOT/NebulaOS-firmware; git -C \$F log --oneline -1"
+run_case ctl ALLOW nebula-architect 0 "architect: separator inside a grep pattern" "grep -n 'a;b' CURRENT_STATE.md"
 run_case ctl DENY ""               0 "archive stays out of bounds" "ls $ARCHIVE" "archived workspace is out of bounds"
 echo
 

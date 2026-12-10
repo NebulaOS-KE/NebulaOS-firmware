@@ -556,32 +556,43 @@ GIT_MUT={"commit","push","add","checkout","switch","reset","clean","stash",
          "am","restore","submodule","remote","config","init","clone"}
 GIT_SAFE_REMOTE={"ls-remote"}
 
-try: toks=shlex.split(cmd)
-except Exception: toks=cmd.split()
-
-# walk tokens, resetting at shell separators so `a && rm b` is still caught
-i=0; fresh=True
-while i < len(toks):
+# 1.0.6 RC verifier finding: shlex over the WHOLE command read `F=/x; git -C
+# $F commit` as ["F=/x;", "git", ...] - the separator glued to a word, so the
+# command after it was never in command position. Split into segments at
+# every separator first (also newlines, subshells and substitutions), then
+# skip leading VAR=value assignments and wrapper words in each. A quoted
+# separator only creates an extra segment: that can over-block a reviewer,
+# never under-block.
+PREFIX={"sudo","env","nohup","time","stdbuf","nice","exec","command","builtin",
+        "xargs","timeout"}
+SEPS=r"[;|&\n\r()]|\$\(|"+chr(96)
+for seg in re.split(SEPS, cmd):
+    if not seg.strip(): continue
+    try: toks=shlex.split(seg)
+    except Exception: toks=seg.split()
+    i=0
+    while i < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i])
+                             or toks[i].split("/")[-1] in PREFIX
+                             or (i > 0 and toks[i].startswith("-"))
+                             or (i > 0 and re.match(r"^[0-9.]+[smhd]?$", toks[i]))):
+        i+=1
+    if i >= len(toks): continue
     t=toks[i]
-    if t in (";","&&","||","|","&"): fresh=True; i+=1; continue
-    if fresh:
-        base=t.split("/")[-1]
-        if base in MUT_CMDS: hit(base)
-        if base=="git":
-            j=i+1
-            while j < len(toks):
-                g=toks[j]
-                if g in ("-C","-c","--git-dir","--work-tree"): j+=2; continue
-                if g.startswith("-"): j+=1; continue
-                break
-            if j < len(toks):
-                sub=toks[j]
-                if sub in GIT_SAFE_REMOTE: pass
-                elif sub in GIT_MUT: hit("git "+sub)
-        if base in ("sync-workspace-control.sh",) or "sync-workspace-control.sh" in t:
-            hit("workspace-control sync")
-        fresh=False
-    i+=1
+    base=t.split("/")[-1]
+    if base in MUT_CMDS: hit(base)
+    if base=="git":
+        j=i+1
+        while j < len(toks):
+            g=toks[j]
+            if g in ("-C","-c","--git-dir","--work-tree"): j+=2; continue
+            if g.startswith("-"): j+=1; continue
+            break
+        if j < len(toks):
+            sub=toks[j]
+            if sub in GIT_SAFE_REMOTE: pass
+            elif sub in GIT_MUT: hit("git "+sub)
+    if any("sync-workspace-control.sh" in w for w in toks[i:]):
+        hit("workspace-control sync")
 ' 2>/dev/null || echo "")
 
 if [ -n "$REVIEW_VERDICT" ]; then
