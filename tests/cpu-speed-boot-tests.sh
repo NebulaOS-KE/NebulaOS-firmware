@@ -22,7 +22,8 @@ trap 'rm -rf "$W"' EXIT
 
 env_s03() {   # the test paths for S03, then the command
 	CS_SYSTEM_DIR="$W/case/system" CS_PROC="$W/case/proc" CS_KMSG="$W/case/kmsg" \
-		CS_STATE="$W/case/run/cpu-speed" CS_HOLD="${HOLD:-30}" "$@"
+		CS_STATE="$W/case/run/cpu-speed" CS_HOLD="${HOLD:-30}" \
+		CS_LAST_RESET="$W/case/last-reset" "$@"
 }
 run() {   # run <setting|-> <proc: file|missing|dir|roN> [trying] -> sets $out, $rc
 	rm -rf "$W/case"; mkdir -p "$W/case/system"
@@ -33,7 +34,8 @@ run() {   # run <setting|-> <proc: file|missing|dir|roN> [trying] -> sets $out, 
 		ro*) echo "${2#ro}" > "$W/case/proc"; chmod 444 "$W/case/proc" ;;   # the write fails, reads N
 		missing) ;;
 	esac
-	[ "${3:-}" = trying ] && echo 1200 > "$W/case/system/cpu-mhz.trying"
+	[ "${3:-}" = trying ] && echo "${MARK:-1200}" > "$W/case/system/cpu-mhz.trying"
+	[ -n "${REASON:-}" ] && echo "REASON=$REASON" > "$W/case/last-reset"
 	out=$(env_s03 sh "$S03" start 2>&1)
 	rc=$?
 }
@@ -69,7 +71,7 @@ check "the marker goes by itself after HOLD seconds" '! trying'
 check "after HOLD: still applied, choice kept" '[ "$(cat "$W/case/system/cpu-mhz")" = 1200 ] && state | grep -qx RESULT=applied'
 
 # The last start at 1200 MHz did not live HOLD seconds (marker still there).
-run 1200 file trying
+REASON=FREEZE run 1200 file trying
 check "loop guard: no switch" '[ "$(cat "$W/case/proc")" = 912 ]'
 check "loop guard: fallback, setting 912" 'state | grep -qx RESULT=fallback && state | grep -qx SETTING=912 && state | grep -qx RUNNING_MHZ=912'
 check "loop guard: the choice is back to 912" '[ "$(cat "$W/case/system/cpu-mhz")" = 912 ] && [ ! -e "$W/case/system/cpu-mhz.tmp" ]'
@@ -108,8 +110,36 @@ i=0; while trying && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 check "1200 failed part-way: the marker goes after HOLD seconds" '! trying'
 run 1200 dir
 rmdir "$W/case/proc"; echo 912 > "$W/case/proc"   # restarted within HOLD: the kernel's 912 again
+echo REASON=FREEZE > "$W/case/last-reset"
 out=$(env_s03 sh "$S03" start 2>&1)
 check "a restart after a part-way failure: fallback, choice 912, notice" 'state | grep -qx RESULT=fallback && [ "$(cat "$W/case/system/cpu-mhz")" = 912 ] && notice | grep -q "runs at 912 MHz again" && ! trying'
+
+# Why the last start ended decides what a marker means (1.0.6: no fallback
+# for a plain power cut).
+REASON=CRASH run 1200 file trying
+check "marker + CRASH: fallback" 'state | grep -qx RESULT=fallback && [ "$(cat "$W/case/proc")" = 912 ]'
+for why in RESTART POWER_OFF; do
+	REASON=$why run 1200 file trying
+	check "marker + $why: no fallback, 1200 again, plain marker" 'state | grep -qx RESULT=applied && [ "$(cat "$W/case/proc")" = 1200 ] && [ "$(cat "$W/case/system/cpu-mhz.trying")" = 1200 ] && [ -z "$(notice)" ]'
+	check "marker + $why: log says orderly" 'grep -q "(applied, after an orderly $why)" "$W/case/kmsg"'
+done
+for why in POWER_ON POWER_CYCLED UNKNOWN ""; do
+	REASON=$why run 1200 file trying
+	check "marker + power loss '$why': one more try at 1200" 'state | grep -qx RESULT=applied && [ "$(cat "$W/case/proc")" = 1200 ] && [ -z "$(notice)" ] && [ "$(cat "$W/case/system/cpu-mhz")" = 1200 ]'
+	check "marker + power loss '$why': the marker counts the try" 'grep -qx "1200 power-loss" "$W/case/system/cpu-mhz.trying"'
+	check "marker + power loss '$why': log says so" 'grep -q "one more try" "$W/case/kmsg"'
+done
+# a second short start after a power loss -> fallback, whatever the reason now
+MARK="1200 power-loss" REASON=POWER_ON run 1200 file trying
+check "second short start after a power loss: fallback" 'state | grep -qx RESULT=fallback && [ "$(cat "$W/case/system/cpu-mhz")" = 912 ] && notice | grep -q "912 MHz again" && ! trying'
+# a power-loss try that lives HOLD seconds clears the count
+HOLD=1 REASON=POWER_CYCLED run 1200 file trying
+i=0; while trying && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+check "a power-loss try that lives HOLD seconds: marker gone, still 1200" '! trying && [ "$(cat "$W/case/system/cpu-mhz")" = 1200 ]'
+# no marker: the reason does not matter
+REASON=FREEZE run 1200 file
+check "no marker + FREEZE: plain switch" 'state | grep -qx RESULT=applied && [ -z "$(notice)" ]'
+env_s03 sh "$S03" stop >/dev/null 2>&1
 
 # /usr/data not writable: no marker, so no switch
 rm -rf "$W/case"; mkdir -p "$W/case/system"; echo 1200 > "$W/case/system/cpu-mhz"; echo 912 > "$W/case/proc"

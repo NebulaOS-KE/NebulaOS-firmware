@@ -21,6 +21,16 @@
 # still reads 912 MHz; after an error part-way through (EIO: the clock already
 # touched) it stays the full HOLD seconds, as after a switch.
 #
+# Why the previous start ended (S03nebulaos-blackbox, run just before this,
+# REASON= in /run/nebulaos/last-reset) decides what a marker means (1.0.6,
+# Tim: no fallback for a plain power cut):
+#   FREEZE, CRASH              -> fallback to 912 MHz at once
+#   RESTART, POWER_OFF         -> orderly: no fallback, switch again
+#   POWER_ON, POWER_CYCLED,    -> a power cut, or switched off by hand after a
+#   UNKNOWN, nothing recorded     hang: one more try at 1200 MHz, with the
+#                                 marker saying so ("1200 power-loss"); a
+#                                 second short start in a row -> fallback
+#
 # Result: one kernel log line and /run/nebulaos/cpu-speed (SETTING=,
 # RUNNING_MHZ=, RESULT=default|applied|refused|unsupported|fallback|skipped).
 
@@ -32,6 +42,7 @@ PROC="${CS_PROC:-/proc/nebulaos_cpu_mhz}"
 KMSG="${CS_KMSG:-/dev/kmsg}"
 STATE="${CS_STATE:-/run/nebulaos/cpu-speed}"
 HOLD="${CS_HOLD:-120}"
+LAST_RESET="${CS_LAST_RESET:-/run/nebulaos/last-reset}"
 
 log() {
 	echo "nebulaos-cpu-speed: $*" > "$KMSG" 2>/dev/null
@@ -49,6 +60,23 @@ fall_back() {
 	sync
 }
 
+# A marker is there: 0 = fall back now. Otherwise sets $mark (what the next
+# marker says) and $guard (for the log line) and removes the old marker.
+guard_falls_back() {
+	why=$(sed -n 's/^REASON=//p' "$LAST_RESET" 2>/dev/null | head -1)
+	case "$why" in
+		FREEZE|CRASH) return 0 ;;
+		RESTART|POWER_OFF) guard="after an orderly $why" ;;
+		*)
+			grep -q 'power-loss' "$TRYING" 2>/dev/null && return 0
+			mark="1200 power-loss"
+			guard="after a power loss (${why:-not recorded}): one more try"
+			;;
+	esac
+	rm -f "$TRYING" 2>/dev/null
+	return 1
+}
+
 start() {
 	setting=$(cat "$SETTING_FILE" 2>/dev/null)
 	case "$setting" in
@@ -56,15 +84,17 @@ start() {
 		*) setting=912 ;;
 	esac
 	result=default
+	mark=1200
+	guard=
 	if [ "$setting" != 1200 ]; then
 		[ -e "$TRYING" ] && rm -f "$TRYING" 2>/dev/null
-	elif [ -e "$TRYING" ]; then
+	elif [ -e "$TRYING" ] && guard_falls_back; then
 		fall_back
 		setting=912
 		result=fallback
 	elif [ ! -e "$PROC" ]; then
 		result=unsupported
-	elif ! echo 1200 > "$TRYING" 2>/dev/null; then
+	elif ! echo "$mark" > "$TRYING" 2>/dev/null; then
 		result=skipped
 	else
 		sync
@@ -91,7 +121,7 @@ start() {
 	mkdir -p "$(dirname "$STATE")" 2>/dev/null
 	printf 'SETTING=%s\nRUNNING_MHZ=%s\nRESULT=%s\n' "$setting" "$running" "$result" \
 		> "$STATE.tmp" 2>/dev/null && mv -f "$STATE.tmp" "$STATE" 2>/dev/null
-	log "setting $setting MHz, running at $running MHz ($result)"
+	log "setting $setting MHz, running at $running MHz ($result${guard:+, $guard})"
 }
 
 stop() {
