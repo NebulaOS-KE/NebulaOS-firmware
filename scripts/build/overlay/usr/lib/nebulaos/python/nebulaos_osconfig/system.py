@@ -29,6 +29,18 @@ ROOT_SLOTS = {"/dev/mmcblk0p7": "A", "/dev/mmcblk0p8": "B"}
 # config-edits.txt from config materialization), shown until acknowledged.
 NOTICES_DIR = os.environ.get("NEBULAOS_NOTICES_DIR",
                              os.path.join(common.NEBULAOS_ROOT, "system", "notices"))
+# 1.0.6: Settings > System > CPU speed. The kernel boots at 912 MHz;
+# /etc/init.d/S03nebulaos-cpu-speed writes 1200 to /proc/nebulaos_cpu_mhz early
+# in boot when this file says 1200. Inside the NebulaOS namespace: kept across
+# image updates, removed by a clean reset (back to 912).
+CPU_MHZ_FILE = os.environ.get("NEBULAOS_CPU_MHZ_FILE",
+                              os.path.join(common.NEBULAOS_ROOT, "system", "cpu-mhz"))
+CPU_MHZ_PROC = os.environ.get("NEBULAOS_CPU_MHZ_PROC", "/proc/nebulaos_cpu_mhz")
+# What S03nebulaos-cpu-speed did at this boot (RESULT=default|applied|refused|
+# unsupported|fallback|skipped; fallback = the restart-loop guard).
+CPU_SPEED_STATE = os.environ.get("NEBULAOS_CPU_SPEED_STATE", "/run/nebulaos/cpu-speed")
+CPU_MHZ_DEFAULT = 912
+CPU_MHZ_CHOICES = (912, 1200)
 _NOTICE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 
 
@@ -97,7 +109,8 @@ def info():
             "hostname": _read("/proc/sys/kernel/hostname"),
             "storage": storage_info(),
             "sftp": {"available": os.access(SFTP_SERVER, os.X_OK)},
-            "notices": notices()}
+            "notices": notices(),
+            "cpu": cpu_info()}
 
 
 def notices():
@@ -237,3 +250,70 @@ def keep_slot():
     if trial and trial.get("from") == current and trial.get("to") != current:
         image.remove_trial()
     return {"result": "DISARMED", "next_boot": current}
+
+
+# -- CPU speed (1.0.6) -----------------------------------------------------------
+# 912 MHz (default, recommended) or 1200 MHz (Creality's stock speed; on
+# ke-dev it gave wrong floating-point results, 1 in 272 test rounds with both
+# hardware threads busy). The choice only takes effect at the next boot: the
+# Moonraker component refuses the change while busy and reboots right after,
+# or writes the old value back if the reboot cannot be started.
+
+def cpu_setting():
+    """The stored choice; anything missing or unknown is the default."""
+    try:
+        value = int(_read(CPU_MHZ_FILE))
+    except ValueError:
+        return CPU_MHZ_DEFAULT
+    return value if value in CPU_MHZ_CHOICES else CPU_MHZ_DEFAULT
+
+
+def cpu_info():
+    try:
+        running = int(_read(CPU_MHZ_PROC))
+    except ValueError:
+        running = None
+    boot = None
+    for line in _read(CPU_SPEED_STATE).splitlines():
+        if line.startswith("RESULT="):
+            boot = line[len("RESULT="):].strip() or None
+    return {"setting": cpu_setting(), "running_mhz": running, "boot_result": boot,
+            "default": CPU_MHZ_DEFAULT, "choices": list(CPU_MHZ_CHOICES)}
+
+
+def _cpu_mhz_arg(mhz):
+    try:
+        value = int(mhz)
+    except (TypeError, ValueError):
+        value = None
+    if value not in CPU_MHZ_CHOICES:
+        raise common.invalid("INVALID_CPU_SPEED", "mhz must be 912 or 1200")
+    return value
+
+
+def set_cpu_speed(mhz):
+    """Store the CPU speed for the next boot. Unchanged: nothing happens (no
+    reboot). Changed: refused while busy, under the maintenance lock, and
+    armed only once Klippy has settled (the [nebulaos] component reboots right
+    after, S34)."""
+    mhz = _cpu_mhz_arg(mhz)
+    previous = cpu_setting()
+    if mhz == previous:
+        return {"result": "UNCHANGED", "mhz": mhz, "previous": previous, "changed": False}
+    token = "cpu-speed-%d" % os.getpid()
+    with common.MaintenanceLock(token):
+        common.reboot_grace()
+        common.refuse_if_busy("request", holder=token)
+        common.atomic_write(CPU_MHZ_FILE, "%d\n" % mhz)
+        common.set_reboot_pending("cpu-speed")
+    return {"result": "SCHEDULED", "mhz": mhz, "previous": previous, "changed": True,
+            "applies": "next boot"}
+
+
+def cancel_cpu_speed(mhz):
+    """Undo set_cpu_speed when the reboot could not be started: the old value
+    back, no reboot pending."""
+    mhz = _cpu_mhz_arg(mhz)
+    common.atomic_write(CPU_MHZ_FILE, "%d\n" % mhz)
+    common.clear_reboot_pending()
+    return {"result": "CANCELLED", "mhz": mhz}

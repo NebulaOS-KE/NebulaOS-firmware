@@ -197,6 +197,8 @@ class NebulaOS:
             ("/machine/nebulaos/system/clean_reset", RequestType.POST,
              self._clean_reset),
             ("/machine/nebulaos/system/swap_slot", RequestType.POST, self._swap_slot),
+            # 1.0.6: CPU speed 912 (default) / 1200 MHz, applied at the next boot.
+            ("/machine/nebulaos/system/cpu_speed", RequestType.POST, self._cpu_speed),
             ("/machine/nebulaos/system/ack_clean_reset", RequestType.POST,
              self._ack_clean_reset),
             ("/machine/nebulaos/system/ack_notice", RequestType.POST,
@@ -606,6 +608,25 @@ class NebulaOS:
         # swap-slot refuses itself (busy check, pending trial): exit 3
         result = await self._write("system", "swap-slot")
         await self._reboot_or_undo(["system", "keep-slot"])
+        return result
+
+    # -- CPU speed (1.0.6) --------------------------------------------------------
+    # Settings > System > CPU speed (touchscreen only, like clean reset and the
+    # slot swap): 912 MHz (default) or 1200 MHz. The helper refuses while busy
+    # (exit 3 -> 409 and the "!! NebulaOS refused:" console line); a change
+    # reboots at once (S03nebulaos-cpu-speed applies it early in boot), an
+    # unchanged value does nothing. If the reboot cannot be started, the old
+    # value is written back and the pending reboot cleared.
+
+    async def _cpu_speed(self, web_request: WebRequest) -> Dict[str, Any]:
+        result = await self._write("system", "set-cpu-speed",
+                                   "--mhz", str(web_request.get_int("mhz")))
+        if result.get("changed"):
+            self.server.send_event(
+                "server:gcode_response",
+                f"NebulaOS: CPU speed {result.get('mhz')} MHz - the printer restarts now")
+            await self._reboot_or_undo(
+                ["system", "cancel-cpu-speed", "--mhz", str(result.get("previous"))])
         return result
 
     # -- MCU firmware (development run 4, 2026-10-11) -----------------------------

@@ -1801,6 +1801,16 @@ case "$_rootssh" in
 		echo "FATAL: /root/.ssh is not the link to /usr/data/nebulaos/system/ssh (#38)" >&2
 		exit 1 ;;
 esac
+# 1.0.6: the CPU speed setting is applied early in boot (S03nebulaos-cpu-speed
+# writes 1200 to the kernel's /proc/nebulaos_cpu_mhz when chosen)
+_cpuspeed=$(debugfs -R "stat /etc/init.d/S03nebulaos-cpu-speed" ${IMAGES}/rootfs.ext2 2>/dev/null)
+case "$_cpuspeed" in
+	*"Mode:  0755"*|*"Mode: 0755"*)
+		echo "OK   /etc/init.d/S03nebulaos-cpu-speed (CPU speed setting, 1.0.6)" ;;
+	*)
+		echo "FATAL: /etc/init.d/S03nebulaos-cpu-speed is missing or not executable (CPU speed, 1.0.6)" >&2
+		exit 1 ;;
+esac
 if debugfs -R "stat /opt/nebulascreen/thumbnails" ${IMAGES}/rootfs.ext2 2>/dev/null | grep -q "Type: symlink"; then
 	echo "OK   /opt/nebulascreen/thumbnails is a symlink to persistent storage"
 else

@@ -81,6 +81,9 @@ class Env(object):
             "NEBULAOS_WIFI_ADDRESS_SECONDS": "0.2",
             "NEBULAOS_CLEAN_RESET_FLAG": os.path.join(self.tmp, "data", ".nebulaos-clean-reset"),
             "NEBULAOS_CMDLINE": os.path.join(self.tmp, "cmdline"),
+            # 1.0.6 CPU speed: never the host's /proc
+            "NEBULAOS_CPU_MHZ_PROC": os.path.join(self.tmp, "cpu-mhz-proc"),
+            "NEBULAOS_CPU_SPEED_STATE": os.path.join(self.tmp, "run-cpu-speed"),
             "NEBULAOS_SLOT_SWAP": os.path.join(self.bin, "slot-swap"),
             # Wi-Fi re-addressing (G20/G5): never the host's udhcpc or arping.
             "NEBULAOS_UDHCPC_PIDFILE": os.path.join(self.tmp, "udhcpc.pid"),
@@ -1641,6 +1644,7 @@ class MaintenanceGateTests(unittest.TestCase):
                 ("clean_nebulaos", self.cleanup.clean_nebulaos),
                 ("request_clean_reset", self.e.system.request_clean_reset),
                 ("swap_slot", self.e.system.swap_slot),
+                ("set_cpu_speed", lambda: self.e.system.set_cpu_speed(1200)),
                 ("mcu_flash", lambda: self.e.mcu.flash("upload/x.bin", "0" * 64))]
 
     def test_refused_while_busy_nothing_changed(self):
@@ -1812,6 +1816,119 @@ class RollbackSchemaTests(unittest.TestCase):
             cfg, err = self.e.network.load_config()
             self.assertTrue(err, bad)
             self.assertEqual(cfg, self.e.network.default_config())
+
+
+class CpuSpeedTests(unittest.TestCase):
+    """1.0.6 Settings > System > CPU speed: 912 (default) or 1200 MHz,
+    stored for the next boot (S03nebulaos-cpu-speed applies 1200)."""
+
+    def setUp(self):
+        self.e = Env()
+        self.s = self.e.system
+        self.c = self.e.common
+        self.c.reboot_grace = lambda sleep=None: 0.0
+        fake_busy(self.c, [None])
+
+    def tearDown(self):
+        self.e.cleanup()
+
+    def stored(self):
+        try:
+            return open(self.s.CPU_MHZ_FILE).read()
+        except OSError:
+            return None
+
+    def test_default_and_info(self):
+        self.assertTrue(self.s.CPU_MHZ_FILE.startswith(self.e.root))
+        self.assertEqual(self.s.cpu_setting(), 912)
+        cpu = self.s.info()["cpu"]
+        self.assertEqual(cpu, {"setting": 912, "running_mhz": None, "boot_result": None,
+                               "default": 912, "choices": [912, 1200]})
+        open(os.environ["NEBULAOS_CPU_MHZ_PROC"], "w").write("1200\n")
+        self.assertEqual(self.s.cpu_info()["running_mhz"], 1200)
+        # what S03nebulaos-cpu-speed wrote at this boot
+        open(os.environ["NEBULAOS_CPU_SPEED_STATE"], "w").write(
+            "SETTING=912\nRUNNING_MHZ=912\nRESULT=fallback\n")
+        self.assertEqual(self.s.cpu_info()["boot_result"], "fallback")
+        open(os.environ["NEBULAOS_CPU_SPEED_STATE"], "w").write("RESULT=\n")
+        self.assertIsNone(self.s.cpu_info()["boot_result"])
+
+    def test_unknown_stored_values_are_the_default(self):
+        os.makedirs(os.path.dirname(self.s.CPU_MHZ_FILE), exist_ok=True)
+        for junk in ("", "abc", "1000", "1200x", "0", "-1200"):
+            open(self.s.CPU_MHZ_FILE, "w").write(junk)
+            self.assertEqual(self.s.cpu_setting(), 912, junk)
+        open(self.s.CPU_MHZ_FILE, "w").write("1200\n")
+        self.assertEqual(self.s.cpu_setting(), 1200)
+
+    def test_change_is_stored_and_arms_the_reboot(self):
+        r = self.s.set_cpu_speed(1200)
+        self.assertEqual(r, {"result": "SCHEDULED", "mhz": 1200, "previous": 912,
+                             "changed": True, "applies": "next boot"})
+        self.assertEqual(self.stored(), "1200\n")
+        self.assertTrue(self.c.reboot_pending())
+        self.assertIsNone(self.c.lock_holder(self.c.MAINTENANCE_LOCK))
+        r = self.s.set_cpu_speed("912")
+        self.assertEqual((r["result"], r["previous"], self.stored()), ("SCHEDULED", 1200, "912\n"))
+
+    def test_unchanged_does_nothing(self):
+        calls = fake_busy(self.c, ["PRINTING"])     # not even asked
+        r = self.s.set_cpu_speed(912)
+        self.assertEqual(r, {"result": "UNCHANGED", "mhz": 912, "previous": 912, "changed": False})
+        self.assertIsNone(self.stored())
+        self.assertFalse(self.c.reboot_pending())
+        self.assertEqual(calls, [])
+
+    def test_invalid_values(self):
+        for bad in (None, "", "abc", 1000, 0, 768, "1200.0", 2400):
+            with self.assertRaises(self.c.OsConfigError, msg=repr(bad)) as cm:
+                self.s.set_cpu_speed(bad)
+            self.assertEqual(cm.exception.code, "INVALID_CPU_SPEED")
+            with self.assertRaises(self.c.OsConfigError, msg=repr(bad)):
+                self.s.cancel_cpu_speed(bad)
+        self.assertIsNone(self.stored())
+
+    def test_refused_while_busy_nothing_stored(self):
+        fake_busy(self.c, ["PRINTING"])
+        with self.assertRaises(self.c.Refused) as cm:
+            self.s.set_cpu_speed(1200)
+        self.assertEqual(cm.exception.code, "PRINTING")
+        self.assertIsNone(self.stored())
+        self.assertFalse(self.c.reboot_pending())
+
+    def test_cancel_puts_the_old_value_back(self):
+        self.s.set_cpu_speed(1200)
+        r = self.s.cancel_cpu_speed(912)
+        self.assertEqual(r, {"result": "CANCELLED", "mhz": 912})
+        self.assertEqual(self.stored(), "912\n")
+        self.assertFalse(self.c.reboot_pending())
+
+    def run_cli(self, argv):
+        out, old = io.StringIO(), sys.stdout
+        sys.stdout = out
+        try:
+            rc = self.e.cli.main(argv)
+        finally:
+            sys.stdout = old
+        return rc, json.loads(out.getvalue())
+
+    def test_cli(self):
+        rc, reply = self.run_cli(["system", "set-cpu-speed", "--mhz", "1200"])
+        self.assertEqual((rc, reply["ok"], reply["result"], reply["changed"]),
+                         (0, True, "SCHEDULED", True))
+        rc, reply = self.run_cli(["system", "cancel-cpu-speed", "--mhz", "912"])
+        self.assertEqual((rc, reply["result"]), (0, "CANCELLED"))
+        rc, reply = self.run_cli(["system", "set-cpu-speed", "--mhz", "1000"])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(reply["error"], "INVALID_CPU_SPEED")
+        rc, reply = self.run_cli(["system", "set-cpu-speed"])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.stored(), "912\n")
+        fake_busy(self.c, ["PRINTING"])
+        rc, reply = self.run_cli(["system", "set-cpu-speed", "--mhz", "1200"])
+        self.assertEqual((rc, reply["error"], reply["refused"]), (3, "PRINTING", True))
+        rc, reply = self.run_cli(["system", "info"])
+        self.assertEqual(reply["cpu"]["setting"], 912)
 
 
 class SystemResetSlotTests(unittest.TestCase):
@@ -4171,6 +4288,22 @@ class ComponentTests(unittest.TestCase):
                 # verbs that refuse themselves: exit 3
                 r=$(cat "%(log)s.busy" 2>/dev/null)
                 [ -n "$r" ] && { printf '{"ok": false, "error": "%%s", "message": "text for %%s", "refused": true}\n' "$r" "$r"; exit 3; } ;;
+              "system set-cpu-speed")
+                # 1.0.6: refuses itself (exit 3); %(log)s.cpu = the stored choice
+                r=$(cat "%(log)s.busy" 2>/dev/null)
+                [ -n "$r" ] && { printf '{"ok": false, "error": "%%s", "message": "text for %%s", "refused": true}\n' "$r" "$r"; exit 3; }
+                prev=$(cat "%(log)s.cpu" 2>/dev/null || echo 912)
+                if [ "$4" = "$prev" ]; then
+                  printf '{"ok": true, "result": "UNCHANGED", "mhz": %%s, "previous": %%s, "changed": false}\n' "$4" "$prev"
+                else
+                  echo "$4" > "%(log)s.cpu"
+                  printf '{"ok": true, "result": "SCHEDULED", "mhz": %%s, "previous": %%s, "changed": true, "applies": "next boot"}\n' "$4" "$prev"
+                fi
+                exit 0 ;;
+              "system cancel-cpu-speed")
+                echo "$4" > "%(log)s.cpu"
+                printf '{"ok": true, "result": "CANCELLED", "mhz": %%s}\n' "$4"
+                exit 0 ;;
               "display set-brightness") echo '{"ok": false, "error": "INVALID_BRIGHTNESS", "message": "m"}'; exit 1 ;;
               "network set-ipv4") echo '{"ok": false, "error": "GATEWAY_UNREACHABLE_REVERTED", "message": "m"}'; exit 2 ;;
             esac
@@ -4582,6 +4715,48 @@ class ComponentTests(unittest.TestCase):
                 self.call("/machine/nebulaos/" + p)
             self.assertIn("REBOOT_FAILED", str(cm.exception))
             self.assertEqual(self.calls()[-1], undo)
+
+    # 1.0.6: Settings > System > CPU speed (touchscreen only, no remote method).
+    def test_cpu_speed_change_reboots(self):
+        self.assertEqual(self.server.endpoints["/machine/nebulaos/system/cpu_speed"][0], 2)
+        r = self.call("/machine/nebulaos/system/cpu_speed", {"mhz": 1200})
+        self.assertEqual((r["result"], r["mhz"], r["previous"], r["changed"]),
+                         ("SCHEDULED", 1200, 912, True))
+        self.assertEqual(self.reboots, 1)
+        self.assertEqual(self.argv()[:4], ["system", "set-cpu-speed", "--mhz", "1200"])
+        self.assertEqual(self.calls(), ["system set-cpu-speed"])   # the verb checks busy itself
+        self.assertIn(("server:gcode_response",
+                       "NebulaOS: CPU speed 1200 MHz - the printer restarts now"), self.server.events)
+        r = self.call("/machine/nebulaos/system/cpu_speed", {"mhz": "912"})
+        self.assertEqual((r["result"], r["previous"], self.reboots), ("SCHEDULED", 1200, 2))
+
+    def test_cpu_speed_unchanged_no_reboot(self):
+        r = self.call("/machine/nebulaos/system/cpu_speed", {"mhz": 912})
+        self.assertEqual((r["result"], r["changed"]), ("UNCHANGED", False))
+        self.assertEqual(self.reboots, 0)
+        self.assertEqual([e for e in self.server.events if e[0] == "server:gcode_response"], [])
+
+    def test_cpu_speed_refused_while_busy(self):
+        for reason in ("PRINTING", "PAUSED", "ACTIVE", "UPDATING"):
+            self.set_busy(reason)
+            self.server.events.clear()
+            with self.assertRaises(Exception) as cm:
+                self.call("/machine/nebulaos/system/cpu_speed", {"mhz": 1200})
+            self.assertEqual(cm.exception.status_code, 409)
+            self.assertTrue(str(cm.exception).startswith(reason + ":"), str(cm.exception))
+            self.assertEqual(self.server.events,
+                             [("server:gcode_response", "!! NebulaOS refused: text for " + reason)])
+        self.assertEqual(self.reboots, 0)
+        self.assertNotIn("system cancel-cpu-speed", self.calls())
+
+    def test_cpu_speed_failed_reboot_puts_the_old_value_back(self):
+        self.reboot_fails = True
+        with self.assertRaises(Exception) as cm:
+            self.call("/machine/nebulaos/system/cpu_speed", {"mhz": 1200})
+        self.assertIn("REBOOT_FAILED", str(cm.exception))
+        self.assertEqual(cm.exception.status_code, 500)
+        self.assertEqual(self.calls(), ["system set-cpu-speed", "system cancel-cpu-speed"])
+        self.assertEqual(self.argv()[:4], ["system", "cancel-cpu-speed", "--mhz", "912"])
 
     def test_mcu_endpoints(self):
         self.assertEqual(self.call("/machine/nebulaos/mcu/files"), {"result": "APPLIED"})

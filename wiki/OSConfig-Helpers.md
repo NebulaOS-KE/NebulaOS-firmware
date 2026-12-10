@@ -497,10 +497,14 @@ readiness mission, 2026-10-09).
 | `boot_slot()` | - | - |
 | `build_info()` | - | - |
 | `cancel_clean_reset()` | `system cancel-clean-reset` | `result` |
-| `info()` | `system busy`, `system cleanup-nebulaos-plan`, `system cleanup-plan`, `system info`, `system storage` | `after_clean_reset`, `build`, `clean_reset_pending`, `hostname`, `kernel`, `notices`, `sftp`, `slot`, `storage` |
+| `cancel_cpu_speed(mhz)` | `system cancel-cpu-speed` | `mhz`, `result` |
+| `cpu_info()` | - | `boot_result`, `choices`, `default`, `running_mhz`, `setting` |
+| `cpu_setting()` | - | - |
+| `info()` | `system busy`, `system cleanup-nebulaos-plan`, `system cleanup-plan`, `system info`, `system storage` | `after_clean_reset`, `build`, `clean_reset_pending`, `cpu`, `hostname`, `kernel`, `notices`, `sftp`, `slot`, `storage` |
 | `keep_slot()` | `system keep-slot` | `next_boot`, `result` |
 | `notices()` | - | - |
 | `request_clean_reset()` | `system clean-reset` | `applies`, `result` |
+| `set_cpu_speed(mhz)` | `system set-cpu-speed` | `applies`, `changed`, `mhz`, `previous`, `result` |
 | `storage_info()` | - | `boot_check`, `error`, `mount` |
 | `swap_slot()` | `system swap-slot` | `applies`, `from`, `next_boot`, `result`, `trial` |
 

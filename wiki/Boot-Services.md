@@ -380,6 +380,30 @@ or crash); then the heartbeat into /dev/pmsg0 for the next boot to read. At shut
 S03: after S02nebulaos-watchdog has counted this start and armed the watchdog (a hang in
 collect is then reset like any other), and before Klipper and the rest have started.
 
+### `S03nebulaos-cpu-speed`
+
+Verbs: `start`, `stop` (`restart`, `reload` do nothing).
+
+1.0.6: Settings > System > CPU speed. The kernel boots the CPU at 912 MHz (#41: at 1200 MHz
+ke-dev computed wrong floating-point results, 1 in 272 test rounds with both hardware threads
+busy). When `/usr/data/nebulaos/system/cpu-mhz` says `1200` (chosen on the screen), it writes
+1200 to `/proc/nebulaos_cpu_mhz`; the kernel (clk-x2000.c) runs the boot-time clock steps and
+scales the delay loop. Anything else leaves 912 MHz. One kernel log line
+(`nebulaos-cpu-speed: setting S MHz, running at R MHz (RESULT)`) and `/run/nebulaos/cpu-speed`
+(`SETTING=`, `RUNNING_MHZ=`, `RESULT=default|applied|refused|unsupported|fallback|skipped`);
+both are in the log bundle, and `system info` shows `RESULT` as `cpu.boot_result`. Never fails
+the boot.
+
+Restart-loop guard: `system/cpu-mhz.trying` is written and synced before the switch and removed
+120 s later (a background `sleep`) or by `stop` (a clean shutdown or reboot, rcK). If the
+printer restarts with the marker still there (kernel panic after 10 s, watchdog after 60 s),
+the next start does not switch: it sets the choice back to 912, leaves the screen notice
+`system/notices/cpu-speed.txt` and reports `fallback`. If the marker cannot be written there is
+no switch (`skipped`).
+
+S03: after S02nebulaos-watchdog and S03nebulaos-blackbox (alphabetical), long before Klipper. A
+clean reset removes the setting (back to 912 MHz).
+
 ### `S03nebulaos-diskswap`
 
 Verbs: `start`, `enable`, `disable`, `status`.

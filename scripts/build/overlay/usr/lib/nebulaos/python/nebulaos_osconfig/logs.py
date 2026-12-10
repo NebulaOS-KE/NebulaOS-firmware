@@ -62,7 +62,9 @@ RUN_FILES = ("/run/nebulaos-boot-scripts.log", "/var/run/nebulaos-boot-timing.lo
              "/run/nebulaos/ddr-qos", "/run/nebulaos/usb-power",
              "/proc/meminfo", "/proc/cmdline",
              # #41 (2026-12-07): CP0 ErrorEPC per CPU at boot (kernel nebulaos_resetpc)
-             "/proc/nebulaos_resetpc")
+             "/proc/nebulaos_resetpc",
+             # 1.0.6: the CPU speed setting and the clock it runs at
+             "/run/nebulaos/cpu-speed", "/proc/nebulaos_cpu_mhz")
 CHUNK = 65536
 DEBUG_HOURS = 24
 # #27 (test build 2): the screen keeps its own level in its config

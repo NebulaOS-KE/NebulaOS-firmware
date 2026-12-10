@@ -4,6 +4,7 @@
 #   nebulaos-osconfig system info
 #   nebulaos-osconfig system clean-reset|cancel-clean-reset|ack-clean-reset
 #   nebulaos-osconfig system swap-slot|keep-slot
+#   nebulaos-osconfig system set-cpu-speed|cancel-cpu-speed --mhz 912|1200
 #   nebulaos-osconfig system ack-notice --id ID
 #   nebulaos-osconfig system storage | cleanup-plan [--videos]   (read-only, walk the drive)
 #   nebulaos-osconfig system busy --profile request|point_of_no_return|git|restart|recovery
@@ -292,6 +293,10 @@ def _dispatch(argv):
                 return cleanup.clean_nebulaos()
             if verb == "ack-notice":
                 return system.ack_notice(_opts(rest, {"id": True}).get("id"))
+            if verb == "set-cpu-speed":
+                return system.set_cpu_speed(_opts(rest, {"mhz": True}).get("mhz"))
+            if verb == "cancel-cpu-speed":
+                return system.cancel_cpu_speed(_opts(rest, {"mhz": True}).get("mhz"))
         elif domain == "logs":
             if verb == "status":
                 _opts(rest, {})

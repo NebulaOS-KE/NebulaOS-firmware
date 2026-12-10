@@ -896,6 +896,30 @@ From the repository's own tests:
 |---|---|---|
 | the whole result | `{"result": "SENT"}` | `test_g98_notify_refused_console_line` |
 
+### `machine.nebulaos.system.cpu_speed`
+
+| | |
+|---|---|
+| HTTP | `POST` `/machine/nebulaos/system/cpu_speed` |
+| JSON-RPC | `machine.nebulaos.system.cpu_speed` |
+| Handler | `_cpu_speed` |
+
+| Parameter | Type | Default |
+|---|---|---|
+| `mhz` | int | required - `912` or `1200` |
+
+Runs `nebulaos-osconfig system set-cpu-speed --mhz N` -> `system.set_cpu_speed` (1.0.6).
+Refused while busy (409, the `!! NebulaOS refused:` console line). A changed value reboots the
+printer at once (`_reboot_or_undo`: if the reboot cannot be started, `system cancel-cpu-speed
+--mhz <previous>` writes the old value back); the same value changes nothing.
+
+Result keys: `applies`, `changed`, `mhz`, `previous`, `result` (`SCHEDULED` or `UNCHANGED`).
+A change also puts `NebulaOS: CPU speed N MHz - the printer restarts now` into the console.
+
+Touchscreen only (Settings > System), like clean reset and the slot swap: no Mainsail macro.
+`machine.nebulaos.system.info` shows the state as `cpu` (`setting`, `running_mhz` from
+`/proc/nebulaos_cpu_mhz`, `boot_result` from `/run/nebulaos/cpu-speed`, `default`, `choices`).
+
 ### `machine.nebulaos.system.swap_slot`
 
 | | |

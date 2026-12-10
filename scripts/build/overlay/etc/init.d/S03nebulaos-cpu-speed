@@ -1,0 +1,102 @@
+#!/bin/sh
+#
+# NebulaOS 1.0.6: Settings > System > CPU speed.
+#
+# The kernel boots the CPU at 912 MHz (#41: at 1200 MHz ke-dev computed wrong
+# floating-point results, 1 in 272 test rounds with both hardware threads
+# busy; none at 912 MHz in 450,358). When /usr/data/nebulaos/system/cpu-mhz
+# says 1200 (Creality's stock speed, chosen on the screen), this moves the CPU
+# to 1200 MHz through /proc/nebulaos_cpu_mhz (kernel clk-x2000.c: the
+# boot-time steps, then the delay loop scaled). Anything else leaves the CPU at
+# 912 MHz. Runs early - after the watchdog and the black box, long before
+# Klipper - and never fails the boot.
+#
+# Restart-loop guard: cpu-mhz.trying is written (and synced) before the
+# switch and removed HOLD seconds later (120), or by a clean shutdown or
+# reboot (rcK: stop). A hang or crash right after the switch restarts the
+# printer (kernel panic: 10 s, watchdog: 60 s) with the marker still there;
+# the next start stays at 912 MHz, sets the choice back to 912 and leaves a
+# notice for the screen. Without the marker (/usr/data not writable) there is
+# no switch.
+#
+# Result: one kernel log line and /run/nebulaos/cpu-speed (SETTING=,
+# RUNNING_MHZ=, RESULT=default|applied|refused|unsupported|fallback|skipped).
+
+SYSTEM_DIR="${CS_SYSTEM_DIR:-/usr/data/nebulaos/system}"
+SETTING_FILE="${CS_SETTING:-$SYSTEM_DIR/cpu-mhz}"
+TRYING="${CS_TRYING:-$SYSTEM_DIR/cpu-mhz.trying}"
+NOTICE="${CS_NOTICE:-$SYSTEM_DIR/notices/cpu-speed.txt}"
+PROC="${CS_PROC:-/proc/nebulaos_cpu_mhz}"
+KMSG="${CS_KMSG:-/dev/kmsg}"
+STATE="${CS_STATE:-/run/nebulaos/cpu-speed}"
+HOLD="${CS_HOLD:-120}"
+
+log() {
+	echo "nebulaos-cpu-speed: $*" > "$KMSG" 2>/dev/null
+	echo "nebulaos-cpu-speed: $*"
+}
+
+fall_back() {
+	printf '912\n' > "$SETTING_FILE.tmp" 2>/dev/null \
+		&& mv -f "$SETTING_FILE.tmp" "$SETTING_FILE" 2>/dev/null
+	rm -f "$SETTING_FILE.tmp" 2>/dev/null
+	mkdir -p "$(dirname "$NOTICE")" 2>/dev/null
+	printf '%s\n' "The printer restarted within 2 minutes of switching the CPU to 1200 MHz, so it runs at 912 MHz again, the recommended speed. You can switch it back in Settings > System; if this happens again, keep 912 MHz." \
+		> "$NOTICE" 2>/dev/null
+	rm -f "$TRYING" 2>/dev/null
+	sync
+}
+
+start() {
+	setting=$(cat "$SETTING_FILE" 2>/dev/null)
+	case "$setting" in
+		1200) ;;
+		*) setting=912 ;;
+	esac
+	result=default
+	if [ "$setting" != 1200 ]; then
+		[ -e "$TRYING" ] && rm -f "$TRYING" 2>/dev/null
+	elif [ -e "$TRYING" ]; then
+		fall_back
+		setting=912
+		result=fallback
+	elif [ ! -e "$PROC" ]; then
+		result=unsupported
+	elif ! echo 1200 > "$TRYING" 2>/dev/null; then
+		result=skipped
+	else
+		sync
+		if echo 1200 > "$PROC" 2>/dev/null; then
+			result=applied
+			( cd / && sleep "$HOLD" && rm -f "$TRYING" && sync ) </dev/null >/dev/null 2>&1 &
+		else
+			result=refused
+			rm -f "$TRYING" 2>/dev/null
+			sync
+		fi
+	fi
+	running=$(cat "$PROC" 2>/dev/null)
+	case "$running" in
+		''|*[!0-9]*) running=unknown ;;
+	esac
+	mkdir -p "$(dirname "$STATE")" 2>/dev/null
+	printf 'SETTING=%s\nRUNNING_MHZ=%s\nRESULT=%s\n' "$setting" "$running" "$result" \
+		> "$STATE.tmp" 2>/dev/null && mv -f "$STATE.tmp" "$STATE" 2>/dev/null
+	log "setting $setting MHz, running at $running MHz ($result)"
+}
+
+stop() {
+	# a clean shutdown or reboot: the 1200 MHz start went well
+	if [ -e "$TRYING" ]; then
+		rm -f "$TRYING" 2>/dev/null
+		sync
+	fi
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) ;;
+	*) echo "Usage: $0 start|stop" >&2; exit 2 ;;
+esac
+exit 0
