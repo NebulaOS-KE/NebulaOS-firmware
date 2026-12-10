@@ -398,7 +398,7 @@ run_case ctl DENY nebula-architect 0 "architect may not write"     "rm -rf $ROOT
 R1="READ-ONLY with respect to source"
 run_case ctl DENY nebula-verifier  0 "verifier: assignment; git commit"   "F=$ROOT/NebulaOS-firmware; git -C \$F commit -m y" "$R1"
 run_case ctl DENY nebula-verifier  0 "verifier: ls; rm"                   "ls; rm -f $ROOT/x" "$R1"
-run_case ctl DENY nebula-verifier  0 "verifier: newline then git push"    "true
+run_case ctl DENY nebula-verifier  0 "verifier: newline, then a push"     "true
 git -C $ROOT/NebulaOS-firmware push" "$R1"
 run_case ctl DENY nebula-architect 0 "architect: rm in a substitution"    "echo \$(rm -f $ROOT/x)" "$R1"
 run_case ctl DENY nebula-architect 0 "architect: env-prefixed rm"         "env A=1 rm -f $ROOT/x" "$R1"
