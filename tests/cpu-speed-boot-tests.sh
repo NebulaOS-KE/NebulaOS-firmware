@@ -4,7 +4,8 @@
 # anything else (absent, 912, garbage) -> nothing written, the kernel's
 # 912 MHz stays. Restart-loop guard: cpu-mhz.trying exists from just before
 # the switch until HOLD seconds later or a clean stop; found at the next
-# start -> no switch, the choice back to 912, a notice. Every case leaves one
+# start -> no switch, the choice back to 912, a notice. A refused switch
+# drops the marker at once only if the CPU still reads 912. Every case leaves one
 # state file and one log line and exits 0; an unknown argument is a usage
 # error.
 set -u
@@ -23,12 +24,13 @@ env_s03() {   # the test paths for S03, then the command
 	CS_SYSTEM_DIR="$W/case/system" CS_PROC="$W/case/proc" CS_KMSG="$W/case/kmsg" \
 		CS_STATE="$W/case/run/cpu-speed" CS_HOLD="${HOLD:-30}" "$@"
 }
-run() {   # run <setting|-> <proc: file|missing|dir> [trying] -> sets $out, $rc
+run() {   # run <setting|-> <proc: file|missing|dir|roN> [trying] -> sets $out, $rc
 	rm -rf "$W/case"; mkdir -p "$W/case/system"
 	[ "$1" != - ] && printf '%s\n' "$1" > "$W/case/system/cpu-mhz"
 	case "$2" in
 		file) echo 912 > "$W/case/proc" ;;
-		dir) mkdir "$W/case/proc" ;;
+		dir) mkdir "$W/case/proc" ;;   # the write fails, the read too
+		ro*) echo "${2#ro}" > "$W/case/proc"; chmod 444 "$W/case/proc" ;;   # the write fails, reads N
 		missing) ;;
 	esac
 	[ "${3:-}" = trying ] && echo 1200 > "$W/case/system/cpu-mhz.trying"
@@ -86,9 +88,28 @@ run 1200 missing
 check "1200 without the kernel interface: unsupported, exit 0" '[ $rc -eq 0 ] && state | grep -qx RESULT=unsupported && state | grep -qx RUNNING_MHZ=unknown'
 check "1200 without the kernel interface: nothing created" '[ ! -e "$W/case/proc" ] && ! trying'
 
+# Refused before the clock was touched (the CPU still reads 912): no guard.
+if [ "$(id -u)" -eq 0 ]; then
+	echo "SKIP: clean refusal (root can write a read-only file)"
+else
+	run 1200 ro912
+	check "1200 refused, still 912: refused, exit 0" '[ $rc -eq 0 ] && state | grep -qx RESULT=refused && state | grep -qx RUNNING_MHZ=912'
+	check "1200 refused, still 912: marker removed at once" '! trying'
+	run 1200 ro1200
+	check "1200 refused, reads 1200: the guard is held" 'state | grep -qx RESULT=refused && state | grep -qx RUNNING_MHZ=1200 && trying'
+fi
+
+# Refused part-way (EIO, the CPU does not read 912): the guard is held as
+# after a switch, goes after HOLD seconds, and catches a restart before that.
+HOLD=1 run 1200 dir
+check "1200 failed part-way: refused, exit 0" '[ $rc -eq 0 ] && state | grep -qx RESULT=refused && state | grep -qx RUNNING_MHZ=unknown'
+check "1200 failed part-way: the guard is held" 'trying'
+i=0; while trying && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+check "1200 failed part-way: the marker goes after HOLD seconds" '! trying'
 run 1200 dir
-check "1200 refused by the kernel: refused, exit 0" '[ $rc -eq 0 ] && state | grep -qx RESULT=refused'
-check "1200 refused by the kernel: marker removed" '! trying'
+rmdir "$W/case/proc"; echo 912 > "$W/case/proc"   # restarted within HOLD: the kernel's 912 again
+out=$(env_s03 sh "$S03" start 2>&1)
+check "a restart after a part-way failure: fallback, choice 912, notice" 'state | grep -qx RESULT=fallback && [ "$(cat "$W/case/system/cpu-mhz")" = 912 ] && notice | grep -q "runs at 912 MHz again" && ! trying'
 
 # /usr/data not writable: no marker, so no switch
 rm -rf "$W/case"; mkdir -p "$W/case/system"; echo 1200 > "$W/case/system/cpu-mhz"; echo 912 > "$W/case/proc"

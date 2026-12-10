@@ -17,7 +17,9 @@
 # printer (kernel panic: 10 s, watchdog: 60 s) with the marker still there;
 # the next start stays at 912 MHz, sets the choice back to 912 and leaves a
 # notice for the screen. Without the marker (/usr/data not writable) there is
-# no switch.
+# no switch. A refused switch removes the marker at once only when the CPU
+# still reads 912 MHz; after an error part-way through (EIO: the clock already
+# touched) it stays the full HOLD seconds, as after a switch.
 #
 # Result: one kernel log line and /run/nebulaos/cpu-speed (SETTING=,
 # RUNNING_MHZ=, RESULT=default|applied|refused|unsupported|fallback|skipped).
@@ -71,8 +73,15 @@ start() {
 			( cd / && sleep "$HOLD" && rm -f "$TRYING" && sync ) </dev/null >/dev/null 2>&1 &
 		else
 			result=refused
-			rm -f "$TRYING" 2>/dev/null
-			sync
+			# Refused before the clock was touched: still 912 MHz,
+			# nothing to guard. Anything else (an error part-way
+			# through the change) keeps the guard, as after a switch.
+			if [ "$(cat "$PROC" 2>/dev/null)" = 912 ]; then
+				rm -f "$TRYING" 2>/dev/null
+				sync
+			else
+				( cd / && sleep "$HOLD" && rm -f "$TRYING" && sync ) </dev/null >/dev/null 2>&1 &
+			fi
 		fi
 	fi
 	running=$(cat "$PROC" 2>/dev/null)
