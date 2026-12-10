@@ -92,7 +92,22 @@ def atomic_write(path, data, mode=0o644):
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError as exc:
+        if exc.errno != errno.EBUSY:
+            raise
+        # 1.0.6: the target is a bind-mount point (the screen's
+        # nebulascreen.json, S01persistent-datastore): a rename onto it is
+        # EBUSY, and renaming the bind source instead would leave the mounts
+        # on the old inode. Write the same bytes in place, then drop tmp.
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.unlink(tmp)
     fsync_dir(directory)
 
 

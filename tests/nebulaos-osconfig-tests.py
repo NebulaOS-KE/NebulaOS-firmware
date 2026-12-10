@@ -17,6 +17,7 @@ import subprocess
 import importlib
 import importlib.util
 import io
+import errno
 import json
 import os
 import shutil
@@ -2665,6 +2666,36 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(self.l.sync_screen_level()["screen_config"], "MISSING")
         open(self.l.SCREEN_CONFIG, "w").write("{broken")
         self.assertEqual(self.l.sync_screen_level()["screen_config"], "MISSING")
+
+    def test_screen_level_reaches_a_bind_mounted_config(self):
+        """1.0.6 (ke-dev): nebulascreen.json is a bind-mount point, so the
+        rename onto it is EBUSY. The level is written in place instead, on
+        the same inode the screen reads; no tmp file is left behind."""
+        self._screen("debug")
+        inode = os.stat(self.l.SCREEN_CONFIG).st_ino
+        real_replace = os.replace
+
+        def busy(src, dst):
+            if dst == self.l.SCREEN_CONFIG:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            return real_replace(src, dst)
+        os.replace = busy
+        try:
+            out = self.l.sync_screen_level()
+        finally:
+            os.replace = real_replace
+        self.assertEqual(out["screen_config"], "APPLIED")
+        self.assertEqual(self._screen_level(), "info")
+        self.assertEqual(os.stat(self.l.SCREEN_CONFIG).st_ino, inode)
+        self.assertEqual([f for f in os.listdir(self.e.tmp) if ".tmp." in f], [])
+        # any other rename error still fails loudly
+        os.replace = lambda s, d: (_ for _ in ()).throw(OSError(errno.EACCES, "denied"))
+        try:
+            open(self.l.LEVEL_FILE, "w").write("debug\n")
+            with self.assertRaises(OSError):
+                self.l.sync_screen_level()
+        finally:
+            os.replace = real_replace
 
     def test_housekeeping_fixes_a_screen_left_on_debug(self):
         self._screen("debug")
