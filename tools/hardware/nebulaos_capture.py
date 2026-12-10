@@ -2458,9 +2458,20 @@ _CLK_REGS = ("echo \"clock: regs CPCCR=$(devmem 0x10000000 32) CPAPCR=$(devmem 0
 
 CAPTURE_PROFILES["cpu-clock"] = (_hwcap_bin("cpuclk") + "$T/cpuclk", False, "cpuclk.gz.b64", 60)
 
+# 1.0.6: cpuclk.c changes the clock behind the kernel's back - the delay loop
+# (udelay_val, loops_per_jiffy) keeps the old speed. A kernel with
+# /proc/nebulaos_cpu_mhz (Settings > System > CPU speed) changes the clock
+# AND scales the delay loop; on such a kernel cpu-mhz-N refuses, nothing
+# written. Use the screen switch there; `cpu-clock` (read-only) still works.
+_CPUCLK_NEW_KERNEL_GUARD = (
+    "if [ -e /proc/nebulaos_cpu_mhz ]; then echo 'CPUCLK_REFUSED: this kernel has "
+    "/proc/nebulaos_cpu_mhz (1.0.6+); cpuclk would leave the delay loop at the old speed. "
+    "Use Settings > System > CPU speed.'; exit 3; fi; ")
+
 for _mhz in (1200, 1104, 1008, 960, 912, 864, 816, 768):
     EXERCISE_PROFILES["cpu-mhz-%d" % _mhz] = (
-        _IDLE_GUARD + _hwcap_bin("cpuclk") + "$T/cpuclk %d; echo \"CPUCLK_EXIT=$?\"" % _mhz, "true", 120)
+        _CPUCLK_NEW_KERNEL_GUARD + _IDLE_GUARD + _hwcap_bin("cpuclk")
+        + "$T/cpuclk %d; echo \"CPUCLK_EXIT=$?\"" % _mhz, "true", 120)
     EXERCISE_PROBES["cpu-mhz-%d" % _mhz] = ("cpuclk.gz.b64",)
 
 for _name, _secs, _threads in (("fp-check", 600, 2), ("fp-check-60m", 3600, 2), ("fp-check-one", 600, 1)):
