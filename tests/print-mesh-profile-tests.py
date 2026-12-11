@@ -73,7 +73,8 @@ def printer_ctx(objects=(), profiles=(), precise=0, precise_module=True):
                                           "stepper_y": Obj({"position_max": "220"})})}),
         "exclude_object": Obj({"objects": [Obj({"polygon": p}) for p in objects]}),
         "gcode_macro _START_END_PARAMS": Obj({"full_bed_mesh_above_percentage_full": 75.0}),
-        "gcode_macro START_PRINT": Obj({"precise_mesh": precise}),
+        "gcode_macro START_PRINT": Obj({"precise_mesh": precise, "first_layer": []}),
+        "gcode_macro _KAMP_Settings": Obj({"purge_clearance": 5.0}),
         "bed_mesh": Obj({"profiles": {p: {} for p in profiles}}),
     })
     if precise_module:
@@ -82,13 +83,16 @@ def printer_ctx(objects=(), profiles=(), precise=0, precise_module=True):
 
 
 FULL_VIA_ADAPTIVE = "BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=1000 PROFILE=adaptive START_PRINT=1"
+# #47 (1.0.7): an adaptive mesh also covers the first layer around the objects; without
+# PRINT_MIN/PRINT_MAX from the slicer that is _KAMP_Settings purge_clearance (5 mm)
+ADAPTIVE_OBJECTS = "BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 PROFILE=adaptive START_PRINT=1"
 
 
 class MacroTests(unittest.TestCase):
     def test_print_mesh_is_named_adaptive_and_unstaged(self):
         small = [[[100, 100], [120, 100], [120, 120], [100, 120]]]
         out = render("_START_PRINT_BED_MESH", params={}, printer=printer_ctx(small))
-        self.assertEqual(out, ["BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1",
+        self.assertEqual(out, [ADAPTIVE_OBJECTS,
                                "_START_PRINT_BED_MESH_UNSTAGE"])
         # bed usage above the threshold: a full mesh through the adaptive
         # path (F2: same points, nothing staged)
@@ -116,7 +120,7 @@ class MacroTests(unittest.TestCase):
         lines are the ones above."""
         small = [[[100, 100], [120, 100], [120, 120], [100, 120]]]
         out = render("_START_PRINT_BED_MESH", params={}, printer=printer_ctx(small, precise=1))
-        self.assertEqual(out, ["BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1 "
+        self.assertEqual(out, [ADAPTIVE_OBJECTS + " "
                                + PRECISE_ARGS, "_START_PRINT_BED_MESH_UNSTAGE"])
         out = render("_START_PRINT_BED_MESH", params={"BED_MESH_ADAPTIVE": "0"},
                      printer=printer_ctx(small, precise=1))
@@ -124,7 +128,7 @@ class MacroTests(unittest.TestCase):
                                "_START_PRINT_BED_MESH_UNSTAGE"])
         for ctx in (printer_ctx(small, precise=0), printer_ctx(small, precise=1, precise_module=False)):
             out = render("_START_PRINT_BED_MESH", params={}, printer=ctx)
-            self.assertEqual(out[0], "BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1")
+            self.assertEqual(out[0], ADAPTIVE_OBJECTS)
         # a profile to load is loaded, precise or not
         out = render("_START_PRINT_BED_MESH", params={"BED_MESH_PROFILE": "default"},
                      printer=printer_ctx(precise=1))
@@ -145,7 +149,7 @@ class MacroTests(unittest.TestCase):
     def test_no_print_mesh_under_a_saved_name(self):
         text = open(PRINT_CFG).read()
         calls = re.findall(r"^\s*BED_MESH_CALIBRATE\b.*$", text, re.M)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         for call in calls:
             self.assertIn("PROFILE=adaptive", call)
         self.assertNotRegex(text, r"(?m)^\s*BED_MESH_PROFILE SAVE")

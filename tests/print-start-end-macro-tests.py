@@ -89,6 +89,7 @@ def start_ctx(switch_value, precise=0):
         "toolhead": Obj({"max_velocity": 500.0, "max_accel": 8000.0,
                          "square_corner_velocity": 5.0, "homed_axes": "xyz"}),
         "configfile": Obj({"settings": {}}),
+        "gcode_macro _KAMP_Settings": Obj({"purge_clearance": 5.0}),
     })
 
 
@@ -297,13 +298,15 @@ class PreciseMeshTests(unittest.TestCase):
         self.assertEqual(steps(lines), ["preparing", "heating_bed", "mesh", "heating_nozzle",
                                         "purge", ""])
 
-    def mesh(self, precise, extension=True, objects=True):
+    def mesh(self, precise, extension=True, objects=True, first_layer=()):
         printer = Obj({
             "configfile": Obj({"settings": {"bed_mesh": {}}, "config": Obj({
                 "stepper_x": Obj({"position_max": "221"}),
                 "stepper_y": Obj({"position_max": "223"})})}),
-            "gcode_macro START_PRINT": Obj({"precise_mesh": precise}),
+            "gcode_macro START_PRINT": Obj({"precise_mesh": precise,
+                                            "first_layer": list(first_layer)}),
             "gcode_macro _START_END_PARAMS": START_END_PARAMS,
+            "gcode_macro _KAMP_Settings": Obj({"purge_clearance": 5.0}),
             "exclude_object": Obj({"objects": [Obj({"polygon": [[90, 90], [110, 110]]})]
                                    if objects else []}),
         })
@@ -320,7 +323,14 @@ class PreciseMeshTests(unittest.TestCase):
         self.assertTrue(self.mesh(1, objects=False).endswith(PRECISE_ARGS))
 
     def test_normal_mesh_unchanged(self):
-        self.assertEqual(self.mesh(0), "BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE=adaptive START_PRINT=1")
+        # #47: without PRINT_MIN/PRINT_MAX the mesh reaches purge_clearance past the objects
+        self.assertEqual(self.mesh(0), "BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5.0 PROFILE=adaptive START_PRINT=1")
+
+    def test_mesh_covers_the_first_layer_from_the_slicer(self):
+        # #47: objects 90..110, the slicer's first layer 88..132 (a brim on one side): the
+        # mesh reaches as far as the first layer sticks out most, 22 mm
+        self.assertIn("ADAPTIVE_MARGIN=22.0 ", self.mesh(0, first_layer=(88, 88, 132, 132)))
+        self.assertNotIn("ADAPTIVE_MARGIN", self.mesh(0, objects=False))
 
     def test_without_the_extension_a_normal_mesh(self):
         self.assertNotIn("SAMPLES", self.mesh(1, extension=False))
@@ -393,9 +403,15 @@ class PurgePlacementTests(unittest.TestCase):
 
     KEYS = ("purge_height", "tip_distance", "purge_margin", "purge_amount", "flow_rate",
             "smart_park_height", "line_purge_z_hop", "line_purge_retract",
-            "line_purge_retract_speed", "purge_min_gap", "purge_edge", "bed_x_max", "bed_y_max")
+            "line_purge_retract_speed", "purge_min_gap", "purge_edge", "bed_x_max", "bed_y_max",
+            "purge_clearance")
 
-    def ctx(self, boxes):
+    def ctx(self, boxes, fl="outline"):
+        # fl: the slicer's PRINT_MIN/PRINT_MAX box; "outline" = exactly the objects'
+        # box (no brim/skirt), None = not sent (START_PRINT stores [])
+        if fl == "outline":
+            fl = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                  max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
         kamp = Obj({k: float(variable("_KAMP_Settings", k)) for k in self.KEYS})
         objs = [{"polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]} for x0, y0, x1, y1 in boxes]
         self.info = []
@@ -403,14 +419,15 @@ class PurgePlacementTests(unittest.TestCase):
             "gcode_macro _KAMP_Settings": kamp,
             "toolhead": Obj({"max_velocity": 500.0}),
             "exclude_object": Obj({"objects": objs}),
+            "gcode_macro START_PRINT": Obj({"first_layer": list(fl) if fl else []}),
         }), action_respond_info=lambda msg: self.info.append(msg) or "")
 
-    def r(self, name, boxes):
+    def r(self, name, boxes, fl="outline"):
         # Klipper's config reader drops inline "# ..." comments; so do we here
-        return [l.split("#")[0].strip() for l in render(name, **self.ctx(boxes))]
+        return [l.split("#")[0].strip() for l in render(name, **self.ctx(boxes, fl))]
 
-    def purge(self, boxes):
-        lines = self.r("_LINE_PURGE", boxes)
+    def purge(self, boxes, fl="outline"):
+        lines = self.r("_LINE_PURGE", boxes, fl)
         return lines, self.info
 
     @staticmethod
@@ -437,7 +454,7 @@ class PurgePlacementTests(unittest.TestCase):
         self.assertTrue(all(5 <= x <= 215 for x in xs), xs)
 
     def test_no_room_anywhere_only_primes(self):
-        lines, info = self.purge([(4, 6, 216, 214)])
+        lines, info = self.purge([(4, 6, 216, 214)], fl=None)
         self.assertIn("No room for a purge line", info[0])
         self.assertFalse([l for l in lines if l.startswith("G1 X") or l.startswith("G1 Y")])
         self.assertIn("G1 E7.0 F144.0", lines)
@@ -463,9 +480,56 @@ class PurgePlacementTests(unittest.TestCase):
         self.assertLessEqual(end, 215.0)
 
     def test_without_objects_left_edge_as_before(self):
-        lines, info = self.purge([])
+        lines, info = self.purge([], fl=None)
         self.assertIn("left", info[0])
+        self.assertIn("unknown", info[0])
         self.assertIn("G0 X5.0 Y86.0", lines)
+
+    # --- #47 (1.0.7): the first layer is larger than the object outlines ---
+    # OrcaSlicer 2.5.3, measured on sliced test prints: a 10 mm brim reaches 9.7 mm past
+    # the outline, a skirt 3.7 mm, a raft 3.3 mm, supports up to 2 mm; first_layer_print_min/
+    # max (PRINT_MIN/PRINT_MAX) contained all of it.
+
+    def test_brim_from_the_slicer_keeps_the_line_off_it(self):
+        # outline 20 mm from the front edge, 10 mm brim (to y=8): the 1.0.6 macro drew the
+        # line in the middle of the 20 mm strip, y=10 - on the brim
+        lines, info = self.purge([(100, 20, 120, 40)], fl=(88, 8, 132, 52))
+        self.assertIn("back", info[0])
+        self.assertIn("first layer from the slicer", info[0])
+        y = self.coord(lines, "G0 X", "Y")
+        self.assertGreaterEqual(y - 2.5, 52)
+
+    def test_wide_first_layer_strip_still_in_front(self):
+        # 30 mm free in front of the brim: the line stays in front, 15 mm off the brim
+        lines, info = self.purge([(100, 40, 120, 60)], fl=(88, 30, 132, 72))
+        self.assertIn("front", info[0])
+        self.assertAlmostEqual(self.coord(lines, "G0 X", "Y"), 15.0)
+
+    def test_old_start_gcode_adds_the_clearance(self):
+        # no PRINT_MIN/PRINT_MAX: the outline grows by purge_clearance (5 mm)
+        lines, info = self.purge([(100, 20, 120, 40)], fl=None)
+        self.assertIn("front", info[0])
+        self.assertIn("object outlines + 5.0 mm", info[0])
+        self.assertAlmostEqual(self.coord(lines, "G0 X", "Y"), 7.5)   # middle of 0..15
+
+    def test_reporter_print_45_with_its_brim_only_primes(self):
+        # the #45 plate had a 10 mm brim reaching y=4.5 and nearly both side edges
+        lines, info = self.purge([(6.04716, 14.502, 213.953, 205.498)],
+                                 fl=(-0.03, 4.51, 220.03, 215.49))
+        self.assertIn("No room for a purge line", info[0])
+        lines, info = self.purge([(6.04716, 14.502, 213.953, 205.498)], fl=None)
+        self.assertIn("No room for a purge line", info[0])
+
+    def test_first_layer_box_without_object_labels(self):
+        lines, info = self.purge([], fl=(60, 60, 160, 160))
+        self.assertIn("front", info[0])
+        self.assertIn("no object labels", info[0])
+        self.assertAlmostEqual(self.coord(lines, "G0 X", "Y"), 45.0)
+
+    def test_smart_park_follows_the_first_layer_too(self):
+        boxes, fl = [(100, 20, 120, 40)], (88, 8, 132, 52)
+        start = [l for l in self.r("_LINE_PURGE", boxes, fl) if l.startswith("G0 X")][0]
+        self.assertIn(start, self.r("_SMART_PARK", boxes, fl))
 
     def test_smart_park_parks_over_the_purge_start(self):
         boxes = [(6.04716, 14.502, 213.953, 205.498)]
@@ -474,6 +538,51 @@ class PurgePlacementTests(unittest.TestCase):
         start = [l for l in purge if l.startswith("G0 X")][0]
         self.assertIn(start, park)
         self.assertIn("G0 Z10.0", park)
+
+    def test_purge_plan_is_the_same_in_both_macros(self):
+        def plan(name):
+            text = macro(name)
+            return text[text.index("# --- purge plan"):text.index("# --- end of purge plan")].split("\n", 1)[1]
+        self.assertEqual(plan("_LINE_PURGE"), plan("_SMART_PARK"))
+
+
+class FirstLayerParameterTests(unittest.TestCase):
+    """#47: START_PRINT PRINT_MIN=x,y PRINT_MAX=x,y (the slicer's first-layer box)."""
+
+    def start(self, extra):
+        params = {"BED_TEMP": "60"}
+        params.update(extra)
+        return render("START_PRINT", params=params,
+                      rawparams=" ".join("%s=%s" % kv for kv in params.items()),
+                      printer=start_ctx(0))
+
+    @staticmethod
+    def stored(lines):
+        v = [l for l in lines if l.startswith("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=first_layer")]
+        assert len(v) == 1, lines
+        return v[0].split("VALUE=", 1)[1]
+
+    def test_slicer_box_is_stored_before_mesh_park_and_purge(self):
+        lines = self.start({"PRINT_MIN": "93.415,93.415", "PRINT_MAX": "126.585,126.585"})
+        self.assertEqual(self.stored(lines), "[93.415,93.415,126.585,126.585]")
+        i = [n for n, l in enumerate(lines) if "VARIABLE=first_layer" in l][0]
+        self.assertLess(i, [n for n, l in enumerate(lines) if l.startswith("_START_PRINT_BED_MESH")][0])
+        self.assertLess(i, lines.index("_SMART_PARK  # park the printhead near the print area"))
+
+    def test_negative_values_from_a_prime_tower_at_the_edge(self):
+        lines = self.start({"PRINT_MIN": "-1.00219,87", "PRINT_MAX": "122,207.42"})
+        self.assertEqual(self.stored(lines), "[-1.00219,87.0,122.0,207.42]")
+
+    def test_not_sent_clears_the_last_print(self):
+        self.assertEqual(self.stored(self.start({})), "[]")
+
+    def test_unfilled_placeholders_are_ignored_and_reported(self):
+        lines = self.start({"PRINT_MIN": "{first_layer_print_min[0]},{first_layer_print_min[1]}",
+                            "PRINT_MAX": "126,126"})
+        self.assertEqual(self.stored(lines), "[]")
+        self.assertTrue([l for l in lines if "PRINT_MIN/PRINT_MAX not understood" in l], lines)
+        lines = self.start({"PRINT_MIN": "130,130", "PRINT_MAX": "126,126"})   # min > max
+        self.assertEqual(self.stored(lines), "[]")
 
 
 if __name__ == "__main__":
