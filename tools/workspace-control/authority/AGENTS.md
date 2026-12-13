@@ -1,5 +1,9 @@
 # AGENTS.md
 
+**Handover first:** read [`CONTINUE.md`](CONTINUE.md), section "START HERE". It is the project's
+memory (state, active work, what is waiting on the human, tool mechanics). No chat history or
+automatic memory carries over between sessions or models; update that section when you stop.
+
 Read [`WORKSPACE_RULES.md`](WORKSPACE_RULES.md) — the operational contract. The short form:
 
 ## Mode: DEV by default
